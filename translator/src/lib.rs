@@ -612,21 +612,22 @@ async fn request(
 
 /// The translation and, when the engine says, the detected input language.
 async fn google(text: &str, input: &str, output: &str) -> Result<(String, Option<String>), String> {
+   // `client=gtx` (what BD sends) got 429 for requests from outside a browser; `at` did not.
+   // POST because a long message overflows the URL.
    let url = format!(
-      "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1&source=input&sl={}&tl={}&q={}",
+      "https://translate.googleapis.com/translate_a/single?client=at&dt=t&dj=1&source=input&sl={}&tl={}",
       percent_encode(input),
-      percent_encode(output),
-      percent_encode(text)
+      percent_encode(output)
    );
-   let body = request(HttpMethod::Get, url, vec![], None).await?;
+   let headers = vec![("Content-Type", "application/x-www-form-urlencoded".to_owned())];
+   let body = request(HttpMethod::Post, url, headers, Some(format!("q={}", percent_encode(text)))).await?;
    let translation = body
       .get("sentences")
       .map(|s| s.items())
       .unwrap_or_default()
       .iter()
       .filter_map(|s| s.get("trans")?.text())
-      .collect::<String>()
-      .replace("?client=gtx", "");
+      .collect::<String>();
    Ok((translation, body.get("src").and_then(|s| s.text())))
 }
 
