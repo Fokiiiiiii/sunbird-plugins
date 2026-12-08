@@ -1,0 +1,18 @@
+[package]
+name = "bgvideo-native"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace: built for the desktop target, apart from the wasm plugins.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
