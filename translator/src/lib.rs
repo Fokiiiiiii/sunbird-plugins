@@ -6,9 +6,11 @@
 //! translated before they go out: `on-send` is sync, so the message is held back and sent again
 //! from `deferred` once translated (or untranslated if every engine fails, as BD does).
 //!
-//! Host limits: no popouts, right-click or per-channel language overrides, so the textarea
-//! button only toggles translation for the channel (or globally), and languages are chosen on the
-//! settings page. Microsoft, iTranslate, Yandex, Papago and Baidu are not ported.
+//! The textarea button opens a dialog with BD's popout choices (on/off and the four languages);
+//! builds without Discord's controls toggle translation instead. A language picked there is kept
+//! in storage and wins over the settings page until that setting is changed.
+//! Host limits: no right-click or per-channel language overrides. Microsoft, iTranslate, Yandex,
+//! Papago and Baidu are not ported.
 
 use std::cell::{
    Cell,
@@ -63,21 +65,32 @@ use sunbird::plugin::{
    },
    ui::{
       Action,
+      Align,
       Button,
       ButtonStyle,
+      Checkbox,
       Choice as Row,
       Component,
       Decorator,
+      Dialog,
+      DialogSize,
       MessageAction,
       Mounted,
       Node,
       Piece,
       Rendered,
+      Select as UiSelect,
+      SelectEntry,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
       add_message_action,
       current_place,
       decorate,
       insert_composer,
       mount,
+      open_dialog,
       toast,
    },
 };
@@ -93,6 +106,19 @@ const TAG_UNTRANSLATE: u32 = 1;
 const TAG_SEND: u32 = 1;
 const TAG_LOCALE: u32 = 2;
 const LOCALE_TRIES: u32 = 120;
+const TAG_TOGGLE: u32 = 10;
+/// The dialog's four language selects are `TAG_CHOICE..TAG_CHOICE + 4`, in `CHOICES` order.
+const TAG_CHOICE: u32 = 11;
+const TAG_DIALOG: u32 = 15;
+const TAG_BELOW: u32 = 1;
+
+/// Setting key, label, whether it is an output language, default.
+const CHOICES: [(&str, &str, bool, &str); 4] = [
+   ("receivedInput", "language_choice_input_received", false, "auto"),
+   ("receivedOutput", "language_choice_output_received", true, "$discord"),
+   ("sentInput", "language_choice_input_sent", false, "auto"),
+   ("sentOutput", "language_choice_output_sent", true, "$discord"),
+];
 
 const GOOGLE_LANGUAGES: &[(&str, &str)] = &[
    ("af", "Afrikaans"), ("am", "Amharic"), ("ar", "Arabic"), ("az", "Azerbaijani"),
@@ -157,7 +183,9 @@ enum Lang {
    Ja,
 }
 
-const STRINGS: [(&str, &str, &str); 24] = [
+const STRINGS: [(&str, &str, &str); 26] = [
+   ("language_dialog_title", "Translator Settings", "翻訳の設定"),
+   ("translation_below", "Show the Translation under the Message and keep the Original", "元のメッセージを残して、翻訳を下に表示します"),
    ("backup_engine", "Backup-Translator", "バックアップ翻訳者"),
    ("context_messagetranslateoption", "Translate Message", "メッセージの翻訳"),
    ("context_messageuntranslateoption", "Untranslate Message", "メッセージの翻訳解除"),
@@ -198,6 +226,8 @@ struct Translated {
    id:       u64,
    original: String,
    label:    String,
+   /// The translation, when it is drawn under the message rather than replacing it.
+   below:    Option<String>,
 }
 
 struct Outgoing {
@@ -212,7 +242,10 @@ struct Handles {
    _send:     SendHook,
    _actions:  Vec<Action>,
    decorator: Decorator,
+   markup:    Decorator,
    button:    Option<(Node, Mounted)>,
+   /// The open language dialog and the channel it was opened in.
+   dialog:    Option<(Mounted, Option<u64>)>,
 }
 
 thread_local! {
@@ -295,6 +328,7 @@ fn define_page() {
       switch("sendOriginalMessage", t("general_sendOriginalMessage"), false),
       switch("showOriginalMessage", t("general_showOriginalMessage"), false),
       switch("useSpoilerInOriginal", "Use Spoilers instead of Quotes for the original Message Text", false),
+      switch("translationBelow", t("translation_below"), false),
       select("receivedInput", t("language_choice_input_received"), language_choices(false), "auto"),
       select("receivedOutput", t("language_choice_output_received"), language_choices(true), "$discord"),
       select("sentInput", t("language_choice_input_sent"), language_choices(false), "auto"),
@@ -722,8 +756,8 @@ struct Done {
 /// BD's translateText. `Ok(None)` when there is nothing to translate or it came back unchanged.
 async fn translate_text(text: &str, sent: bool, forced: Option<String>) -> Result<Option<Done>, String> {
    let (mut stripped, excepts, translatable) = remove_exceptions(text.trim(), sent);
-   let mut input = read_text(if sent { "sentInput" } else { "receivedInput" }, "auto");
-   let output = forced.unwrap_or_else(|| resolve_output(read_text(if sent { "sentOutput" } else { "receivedOutput" }, "$discord")));
+   let mut input = chosen(if sent { "sentInput" } else { "receivedInput" }, "auto");
+   let output = forced.unwrap_or_else(|| resolve_output(chosen(if sent { "sentOutput" } else { "receivedOutput" }, "$discord")));
    if !translatable || input == output {
       return Ok(None);
    }
@@ -808,6 +842,7 @@ fn invalidate(id: u64) {
    HANDLES.with_borrow(|handles| {
       if let Some(handles) = handles {
          handles.decorator.invalidate(Some(id));
+         handles.markup.invalidate(Some(id));
       }
    });
 }
@@ -824,12 +859,14 @@ async fn translate_received(message: &Message, untranslate: bool) {
       },
    };
    if untranslate {
-      let original = TRANSLATED.with_borrow_mut(|list| {
+      let removed = TRANSLATED.with_borrow_mut(|list| {
          let at = list.iter().position(|entry| entry.id == id)?;
-         Some(list.remove(at).original)
+         Some(list.remove(at))
       });
-      if let Some(original) = original {
-         show(&copy, &original);
+      if let Some(entry) = removed {
+         if entry.below.is_none() {
+            show(&copy, &entry.original);
+         }
          invalidate(id);
       }
       return;
@@ -837,7 +874,8 @@ async fn translate_received(message: &Message, untranslate: bool) {
    let content = message.content().unwrap_or_default();
    match translate_text(&content, false, None).await {
       Ok(Some(done)) => {
-         let text = if read_bool("showOriginalMessage", false) {
+         let below = read_bool("translationBelow", false);
+         let text = if !below && read_bool("showOriginalMessage", false) {
             with_original(&done.text, &content)
          } else {
             done.text
@@ -850,9 +888,12 @@ async fn translate_received(message: &Message, untranslate: bool) {
                id,
                original: content,
                label: format!("{} ➝ {}", done.input, done.output),
+               below: below.then(|| text.clone()),
             });
          });
-         show(&copy, &text);
+         if !below {
+            show(&copy, &text);
+         }
          invalidate(id);
       },
       Ok(None) => {},
@@ -909,6 +950,103 @@ fn mount_button() -> Option<(Node, Mounted)> {
          write(Level::Info, &format!("no textarea button: {err:?}"));
          None
       },
+   }
+}
+
+/// A language picked in the dialog, else the settings page's.
+fn chosen(key: &str, default: &str) -> String {
+   storage::get(&format!("choice.{key}"))
+      .filter(|value| !value.is_empty())
+      .unwrap_or_else(|| read_text(key, default))
+}
+
+fn set_chosen(key: &str, value: &str) {
+   if let Err(err) = storage::set(&format!("choice.{key}"), value) {
+      write(Level::Warn, &format!("saving {key}: {err:?}"));
+   }
+}
+
+/// BD's textarea popout. `Err` on builds without Discord's controls.
+fn language_dialog(channel: Option<u64>) -> Result<Mounted, String> {
+   let fail = |err| format!("{err:?}");
+   let root = Node::create(TAG_DIALOG, &Component::Column(Stack {
+      gap:   Space::Sm,
+      align: Align::Stretch,
+      wrap:  false,
+   }))
+   .map_err(fail)?;
+   let enabled = Node::create_checkbox(TAG_TOGGLE, &Checkbox {
+      label:   t("translate_your_message").to_owned(),
+      checked: is_enabled(channel),
+   })
+   .map_err(fail)?;
+   root.insert(&enabled, None);
+   for (tag, (key, label, output, default)) in (TAG_CHOICE..).zip(CHOICES) {
+      let title = Node::create(TAG_DIALOG, &Component::Text(Text {
+         value: t(label).to_owned(),
+         style: TextStyle::Label,
+         color: None,
+      }))
+      .map_err(fail)?;
+      root.insert(&title, None);
+      let select = Node::create_select(tag, &UiSelect {
+         entries:  language_choices(output)
+            .into_iter()
+            .map(|c| SelectEntry {
+               value: c.value,
+               label: c.label,
+            })
+            .collect(),
+         selected: Some(chosen(key, default)),
+      })
+      .map_err(fail)?;
+      root.insert(&select, None);
+   }
+   open_dialog(
+      &Dialog {
+         title:    t("language_dialog_title").to_owned(),
+         subtitle: None,
+         size:     DialogSize::Medium,
+      },
+      &root,
+      None,
+   )
+   .map_err(fail)
+}
+
+fn open_languages(channel: Option<u64>) {
+   match language_dialog(channel) {
+      Ok(mounted) => HANDLES.with_borrow_mut(|handles| {
+         if let Some(handles) = handles {
+            handles.dialog = Some((mounted, channel));
+         }
+      }),
+      Err(err) => {
+         write(Level::Info, &format!("no language dialog: {err}"));
+         toggle(channel);
+      },
+   }
+}
+
+fn dialog_event(tag: u32, event: Event) {
+   match event {
+      Event::Toggled(on) if tag == TAG_TOGGLE => {
+         let channel = HANDLES.with_borrow(|h| h.as_ref().and_then(|h| h.dialog.as_ref()?.1));
+         if is_enabled(channel) != on {
+            toggle(channel);
+         }
+      },
+      Event::Input(value) => {
+         if let Some((key, ..)) = tag.checked_sub(TAG_CHOICE).and_then(|i| CHOICES.get(i as usize)) {
+            set_chosen(key, &value);
+         }
+      },
+      Event::Dismissed if tag == TAG_DIALOG => HANDLES.with_borrow_mut(|handles| {
+         if let Some(handles) = handles {
+            handles.dialog = None;
+         }
+      }),
+      _ => {},
    }
 }
 
@@ -1092,7 +1230,7 @@ struct Translator;
 #[sunbird_sdk::plugin(
    grants: [discord_write, rewrite, messages, http],
    description: "Allows you to translate incoming and your outgoing Messages within the Chat",
-   version: "2.8.6",
+   version: "2.9.0",
    author: "Fokiiiiiii (port), DevilBro (original)",
 )]
 impl Plugin for Translator {
@@ -1104,7 +1242,9 @@ impl Plugin for Translator {
          _send: hook_send(0),
          _actions: register_actions()?,
          decorator,
+         markup: decorate(TAG_BELOW, Decoration::MessageContentMarkup.name(), 0).map_err(|err| format!("{err:?}"))?,
          button: mount_button(),
+         dialog: None,
       };
       HANDLES.set(Some(handles));
       if !known {
@@ -1114,6 +1254,9 @@ impl Plugin for Translator {
    }
 
    async fn setting_changed(key: String, _value: Value) {
+      if CHOICES.iter().any(|(choice, ..)| *choice == key) {
+         set_chosen(&key, "");
+      }
       if key == "addTranslateButton" || key == "usePerChatTranslation" {
          let button = mount_button();
          HANDLES.with_borrow_mut(|handles| {
@@ -1124,9 +1267,10 @@ impl Plugin for Translator {
       }
    }
 
-   async fn ui_event(_tag: u32, event: Event, place: Place) {
-      if let Event::Press = event {
-         toggle(place.channel);
+   async fn ui_event(tag: u32, event: Event, place: Place) {
+      match event {
+         Event::Press => open_languages(place.channel),
+         event => dialog_event(tag, event),
       }
    }
 
@@ -1143,11 +1287,17 @@ impl Plugin for Translator {
       translate_received(message, tag == TAG_UNTRANSLATE).await;
    }
 
-   fn render(_tag: u32, id: u64) -> Option<Rendered> {
+   fn render(tag: u32, id: u64) -> Option<Rendered> {
       TRANSLATED.with_borrow(|list| {
-         list.iter().find(|entry| entry.id == id).map(|entry| Rendered {
+         let entry = list.iter().find(|entry| entry.id == id)?;
+         let text = if tag == TAG_BELOW {
+            entry.below.clone()?
+         } else {
+            format!("({}) {}", t("translated_watermark"), entry.label)
+         };
+         Some(Rendered {
             pieces: vec![Piece {
-               text:  format!("({}) {}", t("translated_watermark"), entry.label),
+               text,
                color: None,
                icons: vec![],
             }],

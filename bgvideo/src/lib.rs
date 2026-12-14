@@ -5,8 +5,10 @@
 //! configures; the transparent background is a theme that clears Discord's base surfaces
 //! and keeps cards, dialogs and inputs, as BD's CSS does.
 //!
-//! Host limits: settings pages have no sliders, custom editors, file pickers or a way to write
-//! a setting back, so sliders are numbers, the recent list is a button, and BD's "Browse",
+//! BD's sliders are in a dialog opened from the settings page; a value set there is kept in
+//! storage and wins over the number field until that field is changed.
+//! Host limits: settings pages have no custom editors, file pickers or a way to write a setting
+//! back, so the recent list is a button, and BD's "Browse",
 //! "Reset settings", status line, media cache and debug logging have no equivalent. AVPlayer
 //! cannot play YouTube embeds, so YouTube links are refused with a toast.
 
@@ -15,6 +17,7 @@ use std::cell::{
    RefCell,
 };
 
+use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
    appearance::{
       Look,
@@ -42,9 +45,22 @@ use sunbird::plugin::{
       get,
    },
    storage,
+   types::Place,
    ui::{
+      Align,
       Choice as Row,
+      Component,
+      Dialog,
+      DialogSize,
+      Mounted,
+      Node,
+      Slider,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
       choose,
+      open_dialog,
       toast,
    },
 };
@@ -55,6 +71,18 @@ const RECENT: &str = "recentSources";
 const LIBRARY_URL: Option<&str> = option_env!("BGVIDEO_NATIVE_MACOS_ARM64_URL");
 const LIBRARY_SHA256: Option<&str> = option_env!("BGVIDEO_NATIVE_MACOS_ARM64_SHA256");
 const MAX_RECENT: usize = 5;
+/// Slider tags are `TAG_SLIDER..`, in `SLIDERS` order.
+const TAG_SLIDER: u32 = 10;
+const TAG_DIALOG: u32 = 20;
+
+/// Setting key, its section, unit, BD's default, minimum, maximum and step.
+const SLIDERS: [(&str, &str, &str, f32, f32, f32, f32); 5] = [
+   ("opacity", "appearance", "%", 30.0, 0.0, 100.0, 1.0),
+   ("blur", "appearance", "px", 1.2, 0.0, 20.0, 0.1),
+   ("brightness", "appearance", "%", 88.0, 0.0, 200.0, 1.0),
+   ("saturate", "appearance", "%", 108.0, 0.0, 300.0, 1.0),
+   ("stallThresholdSeconds", "advanced", "s", 5.0, 1.0, 30.0, 1.0),
+];
 
 const MEDIA_EXTENSIONS: [&str; 11] = [
    "mp4", "webm", "ogv", "ogg", "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp",
@@ -92,6 +120,8 @@ thread_local! {
    static LIBRARY: Cell<Option<u32>> = const { Cell::new(None) };
    static LANG: Cell<Lang> = const { Cell::new(Lang::En) };
    static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
+   /// The open slider dialog and its value labels, in `SLIDERS` order.
+   static DIALOG: RefCell<Option<(Mounted, Vec<Node>)>> = const { RefCell::new(None) };
 }
 
 const STRINGS: &[(&str, &str, &str)] = &[
@@ -103,6 +133,7 @@ const STRINGS: &[(&str, &str, &str)] = &[
    ("apply", "Apply", "適用"),
    ("preview", "Preview", "プレビュー"),
    ("appearance", "Appearance", "見た目"),
+   ("sliders", "Adjust with sliders", "スライダーで調整"),
    ("opacity", "Opacity", "不透明度"),
    ("blur", "Blur", "ぼかし"),
    ("blurHint", "Higher values use more GPU.", "大きいほどGPUの負荷が増えます。"),
@@ -189,6 +220,7 @@ fn define_page() {
       button("apply", t("apply")),
       button("preview", t("preview")),
       button("recentSources", t("recentSources")),
+      button("sliders", t("sliders")),
       number("opacity", titled("appearance", "opacity", "%"), None, 30.0),
       number("blur", titled("appearance", "blur", "px"), Some("blurHint"), 1.2),
       number("brightness", titled("appearance", "brightness", "%"), None, 88.0),
@@ -249,7 +281,8 @@ fn read_bool(key: &str) -> bool {
 }
 
 fn read_number(key: &str, default: f64, min: f64, max: f64) -> f64 {
-   match get(key) {
+   let slid = storage::get(&format!("slider.{key}")).and_then(|v| v.parse::<f64>().ok());
+   match slid.map_or_else(|| get(key), Value::Number) {
       Value::Number(n) if n.is_finite() => n.clamp(min, max),
       _ => default,
    }
@@ -387,6 +420,72 @@ fn push_native(url: &str) {
    }
 }
 
+fn slider_label(at: usize, value: f64) -> Component {
+   let (key, category, unit, ..) = SLIDERS[at];
+   let key = if key == "stallThresholdSeconds" { "stallThreshold" } else { key };
+   Component::Text(Text {
+      value: format!("{}: {value}", titled(category, key, unit)),
+      style: TextStyle::Label,
+      color: None,
+   })
+}
+
+/// BD's sliders. `Err` on builds without Discord's controls.
+fn slider_dialog() -> Result<(Mounted, Vec<Node>), String> {
+   let fail = |err| format!("{err:?}");
+   let root = Node::create(TAG_DIALOG, &Component::Column(Stack {
+      gap:   Space::Sm,
+      align: Align::Stretch,
+      wrap:  false,
+   }))
+   .map_err(fail)?;
+   let mut labels = Vec::new();
+   for (at, (tag, (key, _, _, default, min, max, step))) in (TAG_SLIDER..).zip(SLIDERS).enumerate() {
+      let value = read_number(key, f64::from(default), f64::from(min), f64::from(max));
+      let label = Node::create(TAG_DIALOG, &slider_label(at, value)).map_err(fail)?;
+      root.insert(&label, None);
+      labels.push(label);
+      let slider = Node::create_slider(tag, &Slider {
+         min,
+         max,
+         step,
+         value: value as f32,
+         marks: vec![],
+      })
+      .map_err(fail)?;
+      root.insert(&slider, None);
+   }
+   let mounted = open_dialog(
+      &Dialog {
+         title:    t("sliders").to_owned(),
+         subtitle: None,
+         size:     DialogSize::Medium,
+      },
+      &root,
+      None,
+   )
+   .map_err(fail)?;
+   Ok((mounted, labels))
+}
+
+fn slide(tag: u32, text: &str) {
+   let Some(at) = tag.checked_sub(TAG_SLIDER).map(|i| i as usize).filter(|i| *i < SLIDERS.len()) else {
+      return;
+   };
+   let Ok(value) = text.parse::<f64>() else {
+      return;
+   };
+   // Round to the slider's step, so 1.2 doesn't read back as 1.2000000476837158.
+   let value = (value * 10.0).round() / 10.0;
+   save(&format!("slider.{}", SLIDERS[at].0), &value.to_string());
+   DIALOG.with_borrow(|dialog| {
+      if let Some(label) = dialog.as_ref().and_then(|(_, labels)| labels.get(at)) {
+         let _ = label.update(&slider_label(at, value));
+      }
+   });
+   push_native(&applied());
+}
+
 fn apply_transparency() {
    if !read_bool("transparentBackground") {
       LOOK.set(None);
@@ -517,7 +616,7 @@ struct BgVideo;
 #[sunbird_sdk::plugin(
    grants: [discord_read, native],
    description: "Plays a looping video or image behind Discord's window",
-   version: "1.3.7",
+   version: "1.4.0",
    author: "Fokiiiiiii",
    platform: ["macos-arm64"],
    warning: "Downloads and runs native code inside Discord, which patches two of its drawing instructions so the video shows through",
@@ -545,6 +644,9 @@ impl Plugin for BgVideo {
    }
 
    async fn setting_changed(key: String, _value: Value) {
+      if SLIDERS.iter().any(|(slider, ..)| *slider == key) {
+         save(&format!("slider.{key}"), "");
+      }
       match key.as_str() {
          // A draft until Apply, as BD's source editor.
          "mediaUrlDraft" => {},
@@ -553,8 +655,23 @@ impl Plugin for BgVideo {
       }
    }
 
+   async fn ui_event(tag: u32, event: Event, _place: Place) {
+      match event {
+         Event::Input(value) => slide(tag, &value),
+         Event::Dismissed if tag == TAG_DIALOG => DIALOG.set(None),
+         _ => {},
+      }
+   }
+
    async fn setting_pressed(key: String) {
       match key.as_str() {
+         "sliders" => match slider_dialog() {
+            Ok(dialog) => DIALOG.set(Some(dialog)),
+            Err(err) => {
+               write(Level::Warn, &format!("sliders: {err}"));
+               toast(&err);
+            },
+         },
          "apply" => apply(&read_text("mediaUrlDraft")),
          "preview" => preview(&read_text("mediaUrlDraft")),
          "recentSources" => {

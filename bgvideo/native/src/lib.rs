@@ -88,6 +88,13 @@ fn parse_config(text: &str) -> Config {
    }
 }
 
+/// Only ordinary titled windows get the background. The game overlay is borderless and floats
+/// above the game, so a video behind it would cover the game.
+fn wants_background(level: isize, style_mask: usize) -> bool {
+   // NSNormalWindowLevel, NSWindowStyleMaskTitled.
+   level == 0 && style_mask & 1 != 0
+}
+
 fn is_image(url: &str) -> bool {
    let path = url.split(['?', '#']).next().unwrap_or(url);
    path
@@ -200,6 +207,7 @@ mod macos {
       ReducedMotion,
       TICK_SECONDS,
       is_image,
+      wants_background,
    };
 
    type Id = *mut c_void;
@@ -697,6 +705,9 @@ mod macos {
          if win.is_null() || !send!(win, "isVisible"; bool) {
             continue;
          }
+         if !wants_background(send!(win, "level"; isize), send!(win, "styleMask"; usize)) {
+            continue;
+         }
          let content = send!(win, "contentView"; Id);
          if content.is_null() {
             continue;
@@ -842,6 +853,7 @@ mod tests {
       FMOV_D1_ONE,
       FMOV_S0_ZERO,
       find_clear_patches,
+      wants_background,
    };
 
    /// Discord Phoenix 0.1.0-dev.20261202: `ldrb w8,[x21,#0x9db]; cmp w8,#0` and the two
@@ -849,6 +861,15 @@ mod tests {
    const FULL: [u32; 5] = [0x3967_6ea8, 0x7100_011f, 0x6f00_e400, 0x1e6e_1001, 0x1e60_1c20];
    const PARTIAL: [u32; 3] = [0x3967_6ea8, 0x7100_011f, 0x1e29_1d40];
    const NOP: u32 = 0xd503_201f;
+
+#[test]
+   fn leaves_the_overlay_alone() {
+      // The main window: normal level, titled with a full-size content view.
+      assert!(wants_background(0, 1 | 2 | 4 | 8 | (1 << 15)));
+      // Borderless, or floating above other apps.
+      assert!(!wants_background(0, 0));
+      assert!(!wants_background(1000, 1));
+   }
 
    #[test]
    fn finds_both_clears() {

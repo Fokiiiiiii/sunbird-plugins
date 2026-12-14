@@ -8,7 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird", rev = "2282a20fdf4fae8c2e643df545e6d4b140d5b497" }
 
 [profile.release]
 codegen-units = 1

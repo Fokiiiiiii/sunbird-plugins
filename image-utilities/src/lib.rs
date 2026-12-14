@@ -2,9 +2,10 @@
 //! entries for media, with the same rows, order, labels (en/ja by Discord's locale), URL
 //! clean-up, places and reverse image search engines.
 //!
-//! Phoenix has message, user and server menus but no hook into its image viewer, no image
-//! clipboard and no file access, so BD's viewer features (zoom lens, gallery, details,
-//! resizing, NSFW blur) and the "View / Copy / Save as" rows have no equivalent. Phoenix's own
+//! "View Image" opens the picture in a dialog, and GIFs in the picker get the same actions on
+//! right click. Phoenix has no hook into its image viewer, no image clipboard and no file
+//! access, so BD's zoom lens, gallery, resizing, NSFW blur and "Copy / Save as" have no
+//! equivalent. Phoenix's own
 //! viewer saves and copies media; the "User Avatars" switch also unlocks that for avatars.
 //! Group DM icons and stream previews have no menu to hang a row on.
 
@@ -46,15 +47,22 @@ use sunbird::plugin::{
       ButtonStyle,
       Choice,
       Component,
+      Dialog,
+      DialogSize,
+      GifAction,
       Image,
       MenuTarget,
       MessageAction,
       Mounted,
       Node,
+      PickedGif,
       ProfileTab,
       Space,
       Stack,
+      Text,
+      TextStyle,
       UiError,
+      add_gif_action,
       add_menu_action,
       add_message_action,
       add_profile_tab,
@@ -62,6 +70,7 @@ use sunbird::plugin::{
       copy as clipboard_copy,
       current_place,
       mount,
+      open_dialog,
       toast,
    },
 };
@@ -77,6 +86,10 @@ const TAG_GUILD: u32 = 2;
 /// The avatar page's button, on builds without a menu on people.
 const TAG_AVATAR_BUTTON: u32 = 3;
 const TAG_LOCALE: u32 = 4;
+const TAG_VIEWER: u32 = 5;
+const TAG_GIF: u32 = 6;
+/// Attachments carry no size, so the viewer draws into a fixed box.
+const VIEWER_SIZE: u32 = 512;
 const PICTURE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000" d="M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2zM8.5 13.5l2.5 3 3.5-4.5 4.5 6H5l3.5-4.5z"/></svg>"##;
 const LOCALE_TRIES: u32 = 120;
 
@@ -127,6 +140,8 @@ enum Lang {
 thread_local! {
    static LANG: Cell<Lang> = const { Cell::new(Lang::En) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static GIF_ACTION: RefCell<Option<GifAction>> = const { RefCell::new(None) };
+   static VIEWER: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    /// Where menus on people and servers are missing (arm64 macOS): a profile tab for avatars
    /// and a channel header button for the server icon.
    static FALLBACKS: RefCell<Fallbacks> = const { RefCell::new(Fallbacks { tab: None, header: None, page: None }) };
@@ -135,6 +150,7 @@ thread_local! {
 const STRINGS: &[(&str, &str, &str)] = &[
    ("context_imageactions", "Image Actions", "画像アクション"),
    ("context_videoactions", "Video Actions", "ビデオ アクション"),
+   ("VIEW_IMAGE", "View Image", "画像を表示"),
    ("context_searchwith", "Search {{var0}} with ...", "{{var0}} を...で検索"),
    ("submenu_disabled", "All disabled", "すべて無効"),
    ("COPY_LINK", "Copy Link", "リンクをコピー"),
@@ -488,10 +504,41 @@ async fn search(media: &Media, title: String) {
 }
 
 enum Row {
+   View,
    CopyLink,
    CopyMediaLink,
    OpenLink,
    Search,
+}
+
+/// The picture and its type and address in a large dialog.
+fn view(media: &Media) -> Result<Mounted, UiError> {
+   let root = Node::create(TAG_VIEWER, &Component::Column(Stack {
+      gap:   Space::Md,
+      align: Align::Center,
+      wrap:  false,
+   }))?;
+   let image = Node::create(TAG_VIEWER, &Component::Image(Image {
+      url:    media.file.clone(),
+      width:  VIEWER_SIZE,
+      height: VIEWER_SIZE,
+   }))?;
+   let details = Node::create(TAG_VIEWER, &Component::Text(Text {
+      value: format!("{} · {}", media.file_type.to_ascii_uppercase(), clean_link(&media.original)),
+      style: TextStyle::Muted,
+      color: None,
+   }))?;
+   root.insert(&image, None);
+   root.insert(&details, None);
+   open_dialog(
+      &Dialog {
+         title:    t("context_imageactions").to_owned(),
+         subtitle: None,
+         size:     DialogSize::Large,
+      },
+      &root,
+      None,
+   )
 }
 
 async fn url_menu(media: &Media) {
@@ -500,6 +547,10 @@ async fn url_menu(media: &Media) {
    let engines = enabled_engines();
    let search_label = t("context_searchwith").replace("{{var0}}", kind);
    let mut rows = Vec::new();
+   // The image node draws pictures, not video; `searchable` is BD's list of those.
+   if searchable {
+      rows.push((Row::View, t("VIEW_IMAGE").to_owned()));
+   }
    if !media.original.starts_with("data:") {
       rows.push((Row::CopyLink, t("COPY_LINK").to_owned()));
    }
@@ -523,6 +574,13 @@ async fn url_menu(media: &Media) {
       return;
    };
    match action {
+      Row::View => match view(media) {
+         Ok(mounted) => VIEWER.set(Some(mounted)),
+         Err(err) => {
+            write(Level::Warn, &format!("viewer: {}", err.name()));
+            open(&media.file);
+         },
+      },
       Row::CopyLink => {
          clipboard_copy(&clean_link(&media.original));
          toast(t("LINK_COPIED"));
@@ -609,6 +667,11 @@ fn register() {
       }
    }
    ACTIONS.set(actions);
+   let row = entry().row;
+   match add_gif_action(TAG_GIF, &row) {
+      Ok(action) => GIF_ACTION.set(Some(action)),
+      Err(err) => write(Level::Info, &format!("GIF menu: {}", err.name())),
+   }
 }
 
 fn fallback(target: MenuTarget) {
@@ -754,7 +817,7 @@ struct ImageUtilities;
 #[sunbird_sdk::plugin(
    grants: [http, discord_read],
    description: "Adds context menu actions for images, videos, avatars, server icons and banners: copy link, open link and reverse image search",
-   version: "5.7.1",
+   version: "5.8.0",
    author: "Fokiiiiiii (port), DevilBro (original)",
 )]
 impl Plugin for ImageUtilities {
@@ -785,6 +848,7 @@ impl Plugin for ImageUtilities {
    async fn ui_event(tag: u32, event: Event, place: Place) {
       match (tag, event) {
          (TAG_USER, Event::Opened(user)) => show_avatar_page(user).await,
+         (TAG_VIEWER, Event::Dismissed) => VIEWER.set(None),
          (TAG_AVATAR_BUTTON, Event::Press) => {
             let user = FALLBACKS.with_borrow(|f| f.page.as_ref().map(|(user, ..)| *user));
             if let Some(user) = user {
@@ -797,6 +861,12 @@ impl Plugin for ImageUtilities {
          },
          _ => {},
       }
+   }
+
+   async fn gif_action(_tag: u32, gif: PickedGif) {
+      // `src` is the media the picker plays; `url` is its web page.
+      let url = gif.src.unwrap_or(gif.url);
+      media_menu(filter_urls(same(vec![url])), None).await;
    }
 
    fn action_visible(_tag: u32, message: &Message) -> bool {
