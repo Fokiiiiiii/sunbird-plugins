@@ -507,6 +507,7 @@ struct BgVideo;
    grants: [discord_read, native],
    description: "Plays a looping video or image behind Discord's window",
    version: "1.5.0",
+   min_sunbird: "2026.12.19.2012",
    author: "Fokiiiiiii",
    platform: ["macos-arm64"],
    warning: "Downloads and runs native code inside Discord, which patches two of its drawing instructions so the video shows through",
