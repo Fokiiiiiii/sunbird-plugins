@@ -107,3 +107,17 @@ pub fn decode_special(text: &str) -> Option<(&'static str, String)> {
    };
    Some((id, decode_as(id, text)))
 }
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn special_round_trips() {
+      assert_eq!(decode_special(&encode_special("binary", "hi")).unwrap().1, "hi");
+      assert_eq!(decode_special(&encode_special("hex", "hi")).unwrap().1, "hi");
+      assert_eq!(decode_special(&encode_special("morse", "sos sos")).unwrap().1, "sos sos");
+      assert_eq!(decode_special(&encode_special("braille", "abc")).unwrap().1, "abc");
+      assert!(decode_special("hello there").is_none());
+   }
+}

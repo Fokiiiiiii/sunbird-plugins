@@ -110,14 +110,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # plugin-pack only builds the wasm, so the translator's tests run here, on the host target.
-      # From outside the repo: .cargo/config.toml's build-std cannot build tests.
+      # The plugin crate only compiles for wasm (the SDK's allocator), so its host-free modules are
+      # tested through their own root.
       - name: Test translator
         run: |
-          channel=$(grep -oP 'channel = "\K[^"]+' rust-toolchain.toml)
-          cd "$RUNNER_TEMP"
-          cargo "+$channel" test --locked --manifest-path "$GITHUB_WORKSPACE/translator/Cargo.toml" \
-            --target x86_64-unknown-linux-gnu
+          rustc --edition 2024 --test translator/host_tests.rs -o "$RUNNER_TEMP/translator-tests"
+          "$RUNNER_TEMP/translator-tests"
       - name: Install wasm-opt
         run: |
           cd "$RUNNER_TEMP"
