@@ -1,25 +1,47 @@
 //! Port of the BetterDiscord plugin "Translator" (DevilBro, 2.8.6).
 //!
-//! Same settings, defaults, engines' requests, exceptions, prefixes and en/ja strings (by
-//! Discord's locale). Received messages are translated in place, as BD does, by feeding Discord a
-//! MESSAGE_UPDATE with the new content; "(translated)" is drawn under them. Sent messages are
-//! translated before they go out: `on-send` is sync, so the message is held back and sent again
-//! from `deferred` once translated (or untranslated if every engine fails, as BD does).
+//! Same settings, defaults, engines' requests, exceptions, prefixes, popout modal, per-server and
+//! per-channel languages, icons and en/ja strings (by Discord's locale). Received messages are
+//! translated in place, as BD does, by feeding Discord a MESSAGE_UPDATE with the new content;
+//! "(translated)" is drawn under them and a click on it names the languages (BD's tooltip). Sent
+//! messages are translated before they go out: `on-send` is sync, so the message is held back and
+//! sent again from `deferred` once translated (or untranslated if every engine fails, as BD does).
 //!
-//! The textarea button opens a dialog with BD's popout choices (on/off and the four languages);
-//! builds without Discord's controls toggle translation instead. A language picked there is kept
-//! in storage and wins over the settings page until that setting is changed.
-//! Host limits: no right-click or per-channel language overrides. Microsoft, iTranslate, Yandex,
-//! Papago and Baidu are not ported.
+//! Host limits against BD: the textarea button sits beside the emoji button (the host decides) and
+//! has no right click; menu and toolbar rows draw Discord's "Language" icon; no favorite
+//! languages, no search on selected text, and of an embed only the title is translated.
+
+mod dialog;
+mod engines;
+mod languages;
+mod special;
+mod tables;
 
 use std::cell::{
    Cell,
    RefCell,
 };
 
+use engines::{
+   ENGINES,
+   OAI_ENDPOINT,
+   OAI_MODEL,
+   engine_name,
+   error_keys,
+   json_string,
+   lists,
+};
 use exports::sunbird::plugin::{
    messages_handler::Verdict,
    ui_handler::Event,
+};
+use languages::LANGUAGES;
+use special::{
+   SPECIAL,
+   decode_as,
+   decode_special,
+   encode_special,
+   is_special,
 };
 use sunbird::plugin::{
    discord::get as discord_get,
@@ -32,11 +54,6 @@ use sunbird::plugin::{
    host::{
       defer,
       sleep,
-   },
-   http::{
-      Method as HttpMethod,
-      Request as HttpRequest,
-      fetch,
    },
    json::Value as Json,
    log::{
@@ -65,32 +82,26 @@ use sunbird::plugin::{
    },
    ui::{
       Action,
-      Align,
       Button,
       ButtonStyle,
-      Checkbox,
       Choice as Row,
+      ClickSpot,
       Component,
       Decorator,
-      Dialog,
-      DialogSize,
+      MenuSide,
       MessageAction,
       Mounted,
       Node,
       Piece,
       Rendered,
-      Select as UiSelect,
-      SelectEntry,
-      Space,
-      Stack,
-      Text,
-      TextStyle,
       add_message_action,
+      add_message_button,
+      add_message_click,
+      clicked_on,
       current_place,
       decorate,
       insert_composer,
       mount,
-      open_dialog,
       toast,
    },
 };
@@ -101,18 +112,20 @@ use sunbird_sdk::{
 
 const ENABLED_STATES: &str = "translationEnabledStates";
 const MAX_TRANSLATED: usize = 512;
+/// Message rows.
 const TAG_TRANSLATE: u32 = 0;
 const TAG_UNTRANSLATE: u32 = 1;
+/// The textarea button.
+const TAG_BUTTON: u32 = 0;
+/// `deferred`.
 const TAG_SEND: u32 = 1;
 const TAG_LOCALE: u32 = 2;
+const TAG_WATCH: u32 = 3;
 const LOCALE_TRIES: u32 = 120;
-const TAG_TOGGLE: u32 = 10;
-/// The dialog's four language selects are `TAG_CHOICE..TAG_CHOICE + 4`, in `CHOICES` order.
-const TAG_CHOICE: u32 = 11;
-const TAG_DIALOG: u32 = 15;
+/// The decorator under a message's content.
 const TAG_BELOW: u32 = 1;
 
-/// Setting key, label, whether it is an output language, default.
+/// Setting key, label, whether it is an output language, default: received then sent.
 const CHOICES: [(&str, &str, bool, &str); 4] = [
    ("receivedInput", "language_choice_input_received", false, "auto"),
    ("receivedOutput", "language_choice_output_received", true, "$discord"),
@@ -120,60 +133,24 @@ const CHOICES: [(&str, &str, bool, &str); 4] = [
    ("sentOutput", "language_choice_output_sent", true, "$discord"),
 ];
 
-const GOOGLE_LANGUAGES: &[(&str, &str)] = &[
-   ("af", "Afrikaans"), ("am", "Amharic"), ("ar", "Arabic"), ("az", "Azerbaijani"),
-   ("be", "Belarusian"), ("bg", "Bulgarian"), ("bn", "Bengali"), ("bs", "Bosnian"),
-   ("ca", "Catalan"), ("ceb", "Cebuano"), ("co", "Corsican"), ("cs", "Czech"), ("cy", "Welsh"),
-   ("da", "Danish"), ("de", "German"), ("el", "Greek"), ("en", "English"), ("eo", "Esperanto"),
-   ("es", "Spanish"), ("et", "Estonian"), ("eu", "Basque"), ("fa", "Persian"),
-   ("fi", "Finnish"), ("fr", "French"), ("fy", "Frisian"), ("ga", "Irish"),
-   ("gd", "Scottish Gaelic"), ("gl", "Galician"), ("gu", "Gujarati"), ("ha", "Hausa"),
-   ("haw", "Hawaiian"), ("hi", "Hindi"), ("hmn", "Hmong"), ("hr", "Croatian"),
-   ("ht", "Haitian Creole"), ("hu", "Hungarian"), ("hy", "Armenian"), ("id", "Indonesian"),
-   ("ig", "Igbo"), ("is", "Icelandic"), ("it", "Italian"), ("iw", "Hebrew"),
-   ("ja", "Japanese"), ("jw", "Javanese"), ("ka", "Georgian"), ("kk", "Kazakh"),
-   ("km", "Khmer"), ("kn", "Kannada"), ("ko", "Korean"), ("ku", "Kurdish"), ("ky", "Kyrgyz"),
-   ("la", "Latin"), ("lb", "Luxembourgish"), ("lo", "Lao"), ("lt", "Lithuanian"),
-   ("lv", "Latvian"), ("mg", "Malagasy"), ("mi", "Maori"), ("mk", "Macedonian"),
-   ("ml", "Malayalam"), ("mn", "Mongolian"), ("mr", "Marathi"), ("ms", "Malay"),
-   ("mt", "Maltese"), ("my", "Burmese"), ("ne", "Nepali"), ("nl", "Dutch"),
-   ("no", "Norwegian"), ("ny", "Chichewa"), ("or", "Odia"), ("pa", "Punjabi"),
-   ("pl", "Polish"), ("ps", "Pashto"), ("pt", "Portuguese"), ("ro", "Romanian"),
-   ("ru", "Russian"), ("rw", "Kinyarwanda"), ("sd", "Sindhi"), ("si", "Sinhala"),
-   ("sk", "Slovak"), ("sl", "Slovenian"), ("sm", "Samoan"), ("sn", "Shona"), ("so", "Somali"),
-   ("sq", "Albanian"), ("sr", "Serbian"), ("st", "Sesotho"), ("su", "Sundanese"),
-   ("sv", "Swedish"), ("sw", "Swahili"), ("ta", "Tamil"), ("te", "Telugu"), ("tg", "Tajik"),
-   ("th", "Thai"), ("tk", "Turkmen"), ("tl", "Filipino"), ("tr", "Turkish"), ("tt", "Tatar"),
-   ("ug", "Uyghur"), ("uk", "Ukrainian"), ("ur", "Urdu"), ("uz", "Uzbek"),
-   ("vi", "Vietnamese"), ("xh", "Xhosa"), ("yi", "Yiddish"), ("yo", "Yoruba"),
-   ("zh-CN", "Chinese (Simplified)"), ("zh-TW", "Chinese (Traditional)"), ("zu", "Zulu"),
+const REGIONS: [(&str, &str); 41] = [
+   ("australiacentral", "Australia Central"), ("australiacentral2", "Australia Central 2"),
+   ("australiaeast", "Australia East"), ("australiasoutheast", "Australia Southeast"),
+   ("brazilsouth", "Brazil South"), ("canadacentral", "Canada Central"), ("canadaeast", "Canada East"),
+   ("centralindia", "Central India"), ("centralus", "Central US"), ("eastasia", "East Asia"),
+   ("eastus", "East US"), ("eastus2", "East US 2"), ("francecentral", "France Central"),
+   ("francesouth", "France South"), ("germanynorth", "Germany North"),
+   ("germanywestcentral", "Germany West Central"), ("global", "Global"), ("japaneast", "Japan East"),
+   ("japanwest", "Japan West"), ("koreacentral", "Korea Central"), ("koreasouth", "Korea South"),
+   ("northcentralus", "North Central US"), ("northeurope", "North Europe"), ("norwayeast", "Norway East"),
+   ("norwaywest", "Norway West"), ("southafricanorth", "South Africa North"),
+   ("southafricawest", "South Africa West"), ("southcentralus", "South Central US"),
+   ("southindia", "South India"), ("southeastasia", "Southeast Asia"),
+   ("switzerlandnorth", "Switzerland North"), ("switzerlandwest", "Switzerland West"),
+   ("uaecentral", "UAE Central"), ("uaenorth", "UAE North"), ("uksouth", "UK South"), ("ukwest", "UK West"),
+   ("westcentralus", "West Central US"), ("westeurope", "West Europe"), ("westindia", "West India"),
+   ("westus", "West US"), ("westus2", "West US 2"),
 ];
-const DEEPL_LANGUAGES: [&str; 29] = [
-   "bg", "cs", "da", "de", "en", "el", "es", "et", "fi", "fr", "hu", "id", "it", "ja", "ko", "lt",
-   "lv", "nl", "no", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "tr", "uk", "zh",
-];
-const SPECIAL: [(&str, &str); 4] =
-   [("binary", "Binary"), ("braille", "Braille 6-dot"), ("morse", "Morse"), ("hex", "Hexadecimal")];
-const ENGINES: [(&str, &str); 4] = [
-   ("googleapi", "Google"),
-   ("deepl", "DeepL"),
-   ("deepseek", "DeepSeek"),
-   ("oaicompat", "OAI Compatible"),
-];
-const OAI_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
-const OAI_MODEL: &str = "gpt-3.5-turbo";
-const MORSE: [(char, &str); 46] = [
-   ('a', ".-"), ('b', "-..."), ('c', "-.-."), ('d', "-.."), ('e', "."), ('f', "..-."),
-   ('g', "--."), ('h', "...."), ('i', ".."), ('j', ".---"), ('k', "-.-"), ('l', ".-.."),
-   ('m', "--"), ('n', "-."), ('o', "---"), ('p', ".--."), ('q', "--.-"), ('r', ".-."),
-   ('s', "..."), ('t', "-"), ('u', "..-"), ('v', "...-"), ('w', ".--"), ('x', "-..-"),
-   ('y', "-.--"), ('z', "--.."), ('0', "-----"), ('1', ".----"), ('2', "..---"),
-   ('3', "...--"), ('4', "....-"), ('5', "....."), ('6', "-...."), ('7', "--..."),
-   ('8', "---.."), ('9', "----."), ('.', ".-.-.-"), (',', "--..--"), ('?', "..--.."),
-   ('!', "-.-.--"), ('\'', ".----."), ('/', "-..-."), (':', "---..."), ('=', "-...-"),
-   ('+', ".-.-."), ('-', "-....-"),
-];
-const BRAILLE: &str = "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵";
 
 // ---- strings (BD's `labels`, en and ja) ----
 
@@ -183,15 +160,20 @@ enum Lang {
    Ja,
 }
 
-const STRINGS: [(&str, &str, &str); 26] = [
-   ("language_dialog_title", "Translator Settings", "翻訳の設定"),
+const STRINGS: &[(&str, &str, &str)] = &[
+   ("settings", "Settings", "設定"),
    ("translation_below", "Show the Translation under the Message and keep the Original", "元のメッセージを残して、翻訳を下に表示します"),
    ("backup_engine", "Backup-Translator", "バックアップ翻訳者"),
    ("context_messagetranslateoption", "Translate Message", "メッセージの翻訳"),
    ("context_messageuntranslateoption", "Untranslate Message", "メッセージの翻訳解除"),
    ("detect_language", "Detect Language", "言語を検出"),
+   ("error_dailylimit", "Daily Request Limit reached.", "1 日のリクエスト上限に達しました。"),
+   ("error_hourlylimit", "Hourly Request Limit reached.", "1 時間あたりのリクエスト制限に達しました。"),
+   ("error_keyoutdated", "API-Key outdated.", "API キーが古くなっています。"),
+   ("error_monthlylimit", "Monthly Request Limit reached.", "月間リクエスト制限に達しました。"),
    ("error_serverdown", "Translation Server might be offline.", "翻訳サーバーがオフラインになっている可能性があります。"),
    ("exception_text", "Words starting with {{var0}} will be ignored", "{{var0}} で始まる単語は無視されます"),
+   ("general_addQuickTranslateButton", "Adds a Quick Translate Button in the Message Actions Bar", "メッセージアクションバーにクイック翻訳ボタンを追加します"),
    ("general_addTranslateButton", "Adds a Translate Button to the Channel Textarea", "チャンネルのテキストエリアに翻訳ボタンを追加します"),
    ("general_sendOriginalMessage", "Also sends the original Message when translating your sent Message", "送信したメッセージを翻訳するときに元のメッセージも送信します"),
    ("general_showOriginalMessage", "Also shows the original Message when translating a received Message", "受信したメッセージを翻訳するときに元のメッセージも表示します"),
@@ -200,6 +182,9 @@ const STRINGS: [(&str, &str, &str); 26] = [
    ("language_choice_input_sent", "Input Language in your sent Messages", "送信メッセージの入力言語"),
    ("language_choice_output_received", "Output Language in received Messages", "受信メッセージの出力言語"),
    ("language_choice_output_sent", "Output Language in your sent Messages", "送信メッセージの出力言語"),
+   ("language_selection_channel", "Language Selection will be changed specifically for this Channel", "言語の選択は、このチャンネル専用に変更されます"),
+   ("language_selection_global", "Language Selection will be changed for all Servers", "すべてのサーバーの言語選択が変更されます"),
+   ("language_selection_server", "Language Selection will be changed specifically for this Server", "言語の選択は、このサーバー専用に変更されます"),
    ("prefixes_enable_text", "Prefixes that enable translation with specific language (e.g. $fr, $de, $jp)", "特定の言語で翻訳を可能にするプレフィックス（例：$fr, $de, $jp）"),
    ("toast_translating", "Translating", "翻訳"),
    ("toast_translating_failed", "Failed to translate", "翻訳に失敗しました"),
@@ -208,7 +193,6 @@ const STRINGS: [(&str, &str, &str); 26] = [
    ("translated_watermark", "translated", "翻訳済み"),
    ("translator_engine", "Translator", "翻訳者"),
    ("please_wait", "Please wait...", "お待ちください..."),
-   ("discord_language", "Discord Language", "Discord の言語"),
    ("send_failed", "Could not send the message; it is back in the textarea.", "メッセージを送信できなかったため、入力欄に戻しました。"),
 ];
 
@@ -225,6 +209,8 @@ fn t(key: &str) -> &'static str {
 struct Translated {
    id:       u64,
    original: String,
+   /// The embed titles that were replaced, by embed.
+   titles:   Vec<Option<String>>,
    label:    String,
    /// The translation, when it is drawn under the message rather than replacing it.
    below:    Option<String>,
@@ -240,12 +226,11 @@ struct Outgoing {
 
 struct Handles {
    _send:     SendHook,
+   _click:    Option<Mounted>,
    _actions:  Vec<Action>,
    decorator: Decorator,
    markup:    Decorator,
    button:    Option<(Node, Mounted)>,
-   /// The open language dialog and the channel it was opened in.
-   dialog:    Option<(Mounted, Option<u64>)>,
 }
 
 thread_local! {
@@ -255,6 +240,8 @@ thread_local! {
    static PENDING: RefCell<Vec<Outgoing>> = const { RefCell::new(Vec::new()) };
    static NEXT: Cell<u64> = const { Cell::new(1) };
    static HANDLES: RefCell<Option<Handles>> = const { RefCell::new(None) };
+   /// The channel the textarea button was last drawn for.
+   static CHANNEL: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 // ---- settings (BD's panel, in order, with BD's defaults) ----
@@ -289,58 +276,45 @@ fn switch(key: &str, title: &str, default: bool) -> Spec {
    }))
 }
 
-fn select(key: &str, title: &str, options: Vec<Choice>, default: &str) -> Spec {
-   spec(key, title, None, Kind::Select(Select {
+fn secret(key: &str, title: &str) -> Spec {
+   spec(key, title, None, Kind::Secret(String::new()))
+}
+
+fn region_select() -> Spec {
+   let options = REGIONS
+      .iter()
+      .map(|(value, label)| Choice {
+         value: (*value).to_owned(),
+         label: (*label).to_owned(),
+      })
+      .collect();
+   spec("microsoftRegion", "Microsoft: Region", None, Kind::Select(Select {
       options,
-      default: default.to_owned(),
+      default: "global".to_owned(),
    }))
-}
-
-fn choice(value: &str, label: &str) -> Choice {
-   Choice {
-      value: value.to_owned(),
-      label: label.to_owned(),
-   }
-}
-
-fn language_choices(output: bool) -> Vec<Choice> {
-   let first = if output {
-      choice("$discord", t("discord_language"))
-   } else {
-      choice("auto", t("detect_language"))
-   };
-   let specials = SPECIAL.iter().filter(|_| output).map(|(id, name)| choice(id, name));
-   std::iter::once(first)
-      .chain(GOOGLE_LANGUAGES.iter().map(|(id, name)| choice(id, name)))
-      .chain(specials)
-      .collect()
-}
-
-fn engine_choices(backup: bool) -> Vec<Choice> {
-   let none = backup.then(|| choice("----", "----"));
-   none.into_iter().chain(ENGINES.iter().map(|(id, name)| choice(id, name))).collect()
 }
 
 fn define_page() {
    define(&[
       switch("addTranslateButton", t("general_addTranslateButton"), true),
+      switch("addQuickTranslateButton", t("general_addQuickTranslateButton"), true),
       switch("usePerChatTranslation", t("general_usePerChatTranslation"), true),
       switch("sendOriginalMessage", t("general_sendOriginalMessage"), false),
       switch("showOriginalMessage", t("general_showOriginalMessage"), false),
       switch("useSpoilerInOriginal", "Use Spoilers instead of Quotes for the original Message Text", false),
       switch("translationBelow", t("translation_below"), false),
-      select("receivedInput", t("language_choice_input_received"), language_choices(false), "auto"),
-      select("receivedOutput", t("language_choice_output_received"), language_choices(true), "$discord"),
-      select("sentInput", t("language_choice_input_sent"), language_choices(false), "auto"),
-      select("sentOutput", t("language_choice_output_sent"), language_choices(true), "$discord"),
-      select("translator", t("translator_engine"), engine_choices(false), "googleapi"),
-      select("backup", t("backup_engine"), engine_choices(true), "----"),
-      spec("deeplKey", "DeepL API Key", None, Kind::Secret(String::new())),
+      secret("microsoftKey", "Microsoft API Key"),
+      region_select(),
+      secret("deeplKey", "DeepL API Key"),
       switch("deeplPaid", "DeepL: Paid Version", false),
-      spec("deepseekKey", "DeepSeek API Key", None, Kind::Secret(String::new())),
-      spec("oaicompatKey", "OAI Compatible API Key", None, Kind::Secret(String::new())),
+      secret("deepseekKey", "DeepSeek API Key"),
+      secret("oaicompatKey", "OAI Compatible API Key"),
       spec("oaicompatEndpoint", "OAI Compatible Endpoint", None, Kind::Text(OAI_ENDPOINT.to_owned())),
       spec("oaicompatModel", "OAI Compatible Model", None, Kind::Text(OAI_MODEL.to_owned())),
+      secret("itranslateKey", "iTranslate API Key"),
+      secret("yandexKey", "Yandex API Key"),
+      secret("papagoKey", "Papago API Key (id secret)"),
+      secret("baiduKey", "Baidu API Key (appid key)"),
       spec(
          "wordStart",
          &t("exception_text").replace("{{var0}}", "…"),
@@ -376,14 +350,18 @@ fn prefixes() -> Vec<(String, String)> {
       .collect()
 }
 
-// ---- languages ----
+// ---- languages and engines ----
 
 fn language_name(id: &str) -> String {
-   GOOGLE_LANGUAGES
-      .iter()
-      .chain(SPECIAL.iter())
-      .find(|(code, _)| *code == id)
-      .map_or_else(|| id.to_owned(), |(_, name)| (*name).to_owned())
+   match id {
+      "auto" => t("detect_language").to_owned(),
+      "$discord" => format!("Discord ({})", language_name(&resolve_output(id.to_owned()))),
+      _ => LANGUAGES
+         .iter()
+         .chain(SPECIAL.iter())
+         .find(|(code, _)| *code == id)
+         .map_or_else(|| id.to_owned(), |(_, name)| (*name).to_owned()),
+   }
 }
 
 /// Discord's locale as a Google code, for BD's `$discord`.
@@ -404,19 +382,120 @@ fn resolve_output(choice: String) -> String {
    }
 }
 
-fn is_special(id: &str) -> bool {
-   SPECIAL.iter().any(|(code, _)| *code == id)
+/// A value picked in the dialog, else `default`.
+fn chosen(key: &str, default: &str) -> String {
+   storage::get(&format!("choice.{key}"))
+      .filter(|value| !value.is_empty())
+      .unwrap_or_else(|| read_text(key, default))
 }
 
-fn engine_supports(engine: &str, input: &str, output: &str) -> bool {
-   let base = |code: &str| code.split('-').next().unwrap_or(code).to_owned();
-   match engine {
-      "deepl" => {
-         (input == "auto" || DEEPL_LANGUAGES.contains(&base(input).as_str()))
-            && DEEPL_LANGUAGES.contains(&base(output).as_str())
+fn set_chosen(key: &str, value: &str) {
+   store(&format!("choice.{key}"), value);
+}
+
+fn store(key: &str, value: &str) {
+   if let Err(err) = storage::set(key, value) {
+      write(Level::Warn, &format!("saving {key}: {err:?}"));
+   }
+}
+
+fn primary_engine() -> String {
+   chosen("translator", "googleapi")
+}
+
+/// BD never lets the backup be the translator itself.
+fn backup_engine() -> String {
+   let primary = primary_engine();
+   let backup = chosen("backup", "----");
+   if backup != primary {
+      return backup;
+   }
+   ENGINES.iter().map(|(id, _)| *id).find(|id| *id != primary).unwrap_or("----").to_owned()
+}
+
+/// Where a place's languages are kept: BD's channelLanguages, guildLanguages or the defaults.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+   Global,
+   Server,
+   Channel,
+}
+
+fn scope_key(place: &Place, sent: bool, scope: Scope) -> Option<String> {
+   let side = if sent { "sent" } else { "received" };
+   let channel = place.channel?;
+   match scope {
+      Scope::Global => None,
+      Scope::Server => {
+         let guild = place.guild.map_or_else(|| "@me".to_owned(), |g| g.to_string());
+         Some(format!("lang.g.{guild}.{side}"))
       },
-      "googleapi" | "deepseek" | "oaicompat" => true,
-      _ => false,
+      Scope::Channel => Some(format!("lang.c.{channel}.{side}")),
+   }
+}
+
+/// The input and output kept under a server's or a channel's own key.
+fn scoped(place: &Place, sent: bool, scope: Scope) -> Option<(String, String)> {
+   let value = storage::get(&scope_key(place, sent, scope)?)?;
+   let (input, output) = value.split_once('|')?;
+   Some((input.to_owned(), output.to_owned()))
+}
+
+fn scope(place: &Place, sent: bool) -> Scope {
+   [Scope::Channel, Scope::Server]
+      .into_iter()
+      .find(|&s| scoped(place, sent, s).is_some())
+      .unwrap_or(Scope::Global)
+}
+
+fn global_choice(sent: bool, output: bool) -> String {
+   let (key, _, _, default) = CHOICES[usize::from(sent) * 2 + usize::from(output)];
+   chosen(key, default)
+}
+
+/// BD's getLanguageChoice: the language picked for `place`, as stored (`$discord` unresolved).
+fn raw_choice(place: &Place, sent: bool, output: bool) -> String {
+   let choice = scoped(place, sent, scope(place, sent))
+      .map_or_else(|| global_choice(sent, output), |(i, o)| if output { o } else { i });
+   let known = matches!(choice.as_str(), "auto" | "$discord")
+      || is_special(&choice)
+      || lists(&primary_engine(), &choice)
+      || lists(&backup_engine(), &choice);
+   let choice = if known { choice } else { "auto".to_owned() };
+   if output && choice == "auto" { "en".to_owned() } else { choice }
+}
+
+fn language(place: &Place, sent: bool, output: bool) -> String {
+   resolve_output(raw_choice(place, sent, output))
+}
+
+fn save_choice(place: &Place, sent: bool, output: bool, value: &str) {
+   let scope = scope(place, sent);
+   let Some(key) = scope_key(place, sent, scope) else {
+      set_chosen(CHOICES[usize::from(sent) * 2 + usize::from(output)].0, value);
+      return;
+   };
+   let (mut input, mut out) = scoped(place, sent, scope).unwrap_or_default();
+   if output {
+      value.clone_into(&mut out);
+   } else {
+      value.clone_into(&mut input);
+   }
+   store(&key, &format!("{input}|{out}"));
+}
+
+/// BD's lock button: all servers, then this server, then this channel.
+fn cycle_scope(place: &Place, sent: bool) {
+   let (from, to) = match scope(place, sent) {
+      Scope::Global => (None, Some(Scope::Server)),
+      Scope::Server => (Some(Scope::Server), Some(Scope::Channel)),
+      Scope::Channel => (Some(Scope::Channel), None),
+   };
+   if let Some(key) = from.and_then(|s| scope_key(place, sent, s)) {
+      store(&key, "");
+   }
+   if let Some(key) = to.and_then(|s| scope_key(place, sent, s)) {
+      store(&key, &format!("{}|{}", global_choice(sent, false), global_choice(sent, true)));
    }
 }
 
@@ -527,225 +606,7 @@ fn add_exceptions(mut text: String, excepts: &[String]) -> String {
    text
 }
 
-// ---- special languages (BD's string2binary & co.) ----
-
-fn encode_special(id: &str, text: &str) -> String {
-   match id {
-      "binary" => text.bytes().map(|b| format!("{b:08b}")).collect::<Vec<_>>().join(" "),
-      "hex" => text.bytes().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "),
-      "morse" => text
-         .to_lowercase()
-         .split_whitespace()
-         .map(|word| {
-            word.chars()
-               .filter_map(|c| MORSE.iter().find(|(k, _)| *k == c).map(|(_, m)| *m))
-               .collect::<Vec<_>>()
-               .join(" ")
-         })
-         .collect::<Vec<_>>()
-         .join(" / "),
-      _ => text
-         .to_lowercase()
-         .chars()
-         .map(|c| match c {
-            'a'..='z' => BRAILLE.chars().nth((c as u8 - b'a') as usize).unwrap_or(c),
-            c => c,
-         })
-         .collect(),
-   }
-}
-
-/// BD's checkForSpecialCase: the special language `text` is written in, decoded.
-fn decode_special(text: &str) -> Option<(&'static str, String)> {
-   let tokens: Vec<&str> = text.split_whitespace().collect();
-   if tokens.is_empty() {
-      return None;
-   }
-   let bytes_in = |radix: u32, len: usize| -> Option<String> {
-      let bytes = tokens
-         .iter()
-         .map(|t| (t.len() == len).then(|| u8::from_str_radix(t, radix).ok()).flatten())
-         .collect::<Option<Vec<u8>>>()?;
-      Some(String::from_utf8_lossy(&bytes).into_owned())
-   };
-   if let Some(decoded) = bytes_in(2, 8) {
-      return Some(("binary", decoded));
-   }
-   if tokens.len() > 1
-      && let Some(decoded) = bytes_in(16, 2)
-   {
-      return Some(("hex", decoded));
-   }
-   if text.chars().all(|c| matches!(c, '.' | '-' | '/' | ' ')) && text.contains(['.', '-']) {
-      let decoded = text
-         .split('/')
-         .map(|word| {
-            word.split_whitespace()
-               .filter_map(|code| MORSE.iter().find(|(_, m)| *m == code).map(|(k, _)| *k))
-               .collect::<String>()
-         })
-         .collect::<Vec<_>>()
-         .join(" ");
-      return Some(("morse", decoded));
-   }
-   if text.chars().all(|c| c == ' ' || BRAILLE.contains(c)) {
-      let decoded = text
-         .chars()
-         .map(|c| BRAILLE.chars().position(|b| b == c).map_or(c, |i| (b'a' + i as u8) as char))
-         .collect();
-      return Some(("braille", decoded));
-   }
-   None
-}
-
-// ---- engines ----
-
-fn json_string(text: &str) -> String {
-   let mut out = String::from("\"");
-   for c in text.chars() {
-      match c {
-         '"' => out.push_str("\\\""),
-         '\\' => out.push_str("\\\\"),
-         c if u32::from(c) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(c))),
-         c => out.push(c),
-      }
-   }
-   out.push('"');
-   out
-}
-
-fn percent_encode(input: &str) -> String {
-   input
-      .bytes()
-      .map(|b| match b {
-         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-         _ => format!("%{b:02X}"),
-      })
-      .collect()
-}
-
-async fn request(
-   method: HttpMethod,
-   url: String,
-   headers: Vec<(&str, String)>,
-   body: Option<String>,
-) -> Result<Json, String> {
-   let response = fetch(HttpRequest {
-      method,
-      url,
-      headers: headers.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
-      body: body.map(String::into_bytes),
-   })
-   .await
-   .map_err(|err| format!("{err:?}"))?;
-   if response.status != 200 {
-      return Err(format!("HTTP {}", response.status));
-   }
-   Json::parse(&String::from_utf8_lossy(&response.body)).ok_or_else(|| "bad JSON".to_owned())
-}
-
-/// The translation and, when the engine says, the detected input language.
-async fn google(text: &str, input: &str, output: &str) -> Result<(String, Option<String>), String> {
-   // `client=gtx` (what BD sends) got 429 for requests from outside a browser; `at` did not.
-   // POST because a long message overflows the URL.
-   let url = format!(
-      "https://translate.googleapis.com/translate_a/single?client=at&dt=t&dj=1&source=input&sl={}&tl={}",
-      percent_encode(input),
-      percent_encode(output)
-   );
-   let headers = vec![("Content-Type", "application/x-www-form-urlencoded".to_owned())];
-   let body = request(HttpMethod::Post, url, headers, Some(format!("q={}", percent_encode(text)))).await?;
-   let translation = body
-      .get("sentences")
-      .map(|s| s.items())
-      .unwrap_or_default()
-      .iter()
-      .filter_map(|s| s.get("trans")?.text())
-      .collect::<String>();
-   Ok((translation, body.get("src").and_then(|s| s.text())))
-}
-
-fn deepl_code(code: &str, target: bool) -> String {
-   let base = code.split('-').next().unwrap_or(code).to_ascii_uppercase();
-   match (base.as_str(), target) {
-      ("EN", true) => "EN-US".to_owned(),
-      ("PT", true) => "PT-PT".to_owned(),
-      ("NO", _) => "NB".to_owned(),
-      _ => base,
-   }
-}
-
-async fn deepl(text: &str, input: &str, output: &str) -> Result<(String, Option<String>), String> {
-   let host = if read_bool("deeplPaid", false) { "api.deepl.com" } else { "api-free.deepl.com" };
-   let source = if input == "auto" {
-      String::new()
-   } else {
-      format!(",\"source_lang\":{}", json_string(&deepl_code(input, false)))
-   };
-   let body = format!(
-      "{{\"text\":[{}],\"target_lang\":{}{source}}}",
-      json_string(text),
-      json_string(&deepl_code(output, true))
-   );
-   let headers = vec![
-      ("Authorization", format!("DeepL-Auth-Key {}", read_text("deeplKey", ""))),
-      ("Content-Type", "application/json".to_owned()),
-   ];
-   let body = request(HttpMethod::Post, format!("https://{host}/v2/translate"), headers, Some(body)).await?;
-   let first = body.get("translations").and_then(|t| t.items().into_iter().next()).ok_or("no translation")?;
-   let detected = first.get("detected_source_language").and_then(|l| l.text()).map(|l| l.to_lowercase());
-   Ok((first.get("text").and_then(|t| t.text()).unwrap_or_default(), detected))
-}
-
-/// BD's deepSeekTranslate / openAiCompatibleTranslate: the same prompt to a chat completion.
-async fn chat(engine: &str, text: &str, input: &str, output: &str) -> Result<(String, Option<String>), String> {
-   let (url, key, model) = if engine == "deepseek" {
-      ("https://api.deepseek.com/v1/chat/completions".to_owned(), read_text("deepseekKey", ""), "deepseek-v4-flash".to_owned())
-   } else {
-      (read_text("oaicompatEndpoint", OAI_ENDPOINT), read_text("oaicompatKey", ""), read_text("oaicompatModel", OAI_MODEL))
-   };
-   let from = if input == "auto" { String::new() } else { format!("{} ", language_name(input)) };
-   let flat = text.replace('\n', " [NEWLINE] ").split_whitespace().collect::<Vec<_>>().join(" ");
-   let prompt = format!(
-      "You are a professional localization expert. Translate the following {from}content to {} following these rules:\n\
-       1. Return ONLY the translation without any explanations\n\
-       2. Use natural, fluent language\n\
-       3. Maintain consistent terminology for technical/game terms\n\
-       4. Preserve the original tone and style\n\
-       5. Use concise sentence structures\n\
-       6. Handle numbers/units/proper nouns correctly\n\
-       7. Use community-approved expressions for game content\n\
-       8. Convert [NEWLINE] markers to actual line breaks (don't show them literally)\n\n\
-       Text to translate:\n{flat}",
-      language_name(output)
-   );
-   let body = format!(
-      "{{\"model\":{},\"messages\":[{{\"role\":\"system\",\"content\":\"You are a senior bilingual localization specialist\"}},{{\"role\":\"user\",\"content\":{}}}],\"temperature\":0.2,\"top_p\":0.8}}",
-      json_string(&model),
-      json_string(&prompt)
-   );
-   let headers = vec![("Content-Type", "application/json".to_owned()), ("Authorization", format!("Bearer {key}"))];
-   let body = request(HttpMethod::Post, url, headers, Some(body)).await?;
-   let content = body
-      .get("choices")
-      .and_then(|c| c.items().into_iter().next())
-      .and_then(|c| c.get("message")?.get("content")?.text())
-      .ok_or("no choice")?;
-   Ok((content.replace("[NEWLINE]", "\n"), None))
-}
-
-async fn run_engine(engine: &str, text: &str, input: &str, output: &str) -> Result<(String, Option<String>), String> {
-   let name = ENGINES.iter().find(|(id, _)| *id == engine).map_or(engine, |(_, n)| n);
-   toast(&format!("{} ({name}) - {}", t("toast_translating"), t("please_wait")));
-   let result = match engine {
-      "googleapi" => google(text, input, output).await,
-      "deepl" => deepl(text, input, output).await,
-      _ => chat(engine, text, input, output).await,
-   };
-   result.and_then(|(text, detected)| {
-      if text.trim().is_empty() { Err("empty".to_owned()) } else { Ok((text, detected)) }
-   })
-}
+// ---- translating ----
 
 struct Done {
    text:   String,
@@ -753,43 +614,57 @@ struct Done {
    output: String,
 }
 
-/// BD's translateText. `Ok(None)` when there is nothing to translate or it came back unchanged.
-async fn translate_text(text: &str, sent: bool, forced: Option<String>) -> Result<Option<Done>, String> {
+fn error_toast(engine: &str, status: u16) -> String {
+   let reason = error_keys(engine, status).iter().map(|key| t(key)).collect::<Vec<_>>().join("/");
+   format!("{}. {}. {reason}", t("toast_translating_failed"), t("toast_translating_tryanother"))
+}
+
+/// BD's translateText. `None` when there is nothing to translate, it came back unchanged or every
+/// engine failed (each failure has had its toast).
+async fn translate_text(text: &str, sent: bool, forced: Option<String>) -> Option<Done> {
    let (mut stripped, excepts, translatable) = remove_exceptions(text.trim(), sent);
-   let mut input = chosen(if sent { "sentInput" } else { "receivedInput" }, "auto");
-   let output = forced.unwrap_or_else(|| resolve_output(chosen(if sent { "sentOutput" } else { "receivedOutput" }, "$discord")));
+   let place = current_place();
+   let mut input = language(&place, sent, false);
+   let output = forced.unwrap_or_else(|| language(&place, sent, true));
    if !translatable || input == output {
-      return Ok(None);
+      return None;
    }
+   let special = if is_special(&input) {
+      Some((input.clone(), decode_as(&input, &stripped)))
+   } else if input == "auto" {
+      decode_special(&stripped).map(|(id, decoded)| (id.to_owned(), decoded))
+   } else {
+      None
+   };
+   let is_decoded = special.is_some();
    let mut input_name = None;
-   if input == "auto"
-      && let Some((special, decoded)) = decode_special(&stripped)
-   {
-      input_name = Some(language_name(special));
+   if let Some((id, decoded)) = special {
+      input_name = Some(language_name(&id));
       stripped = decoded;
+      "auto".clone_into(&mut input);
    }
    let translated = if is_special(&output) {
       encode_special(&output, &stripped)
    } else {
-      let primary = read_text("translator", "googleapi");
-      let backup = read_text("backup", "----");
-      let mut last = primary.clone();
-      let mut result = Err(String::new());
-      for engine in [primary, backup] {
-         if !engine_supports(&engine, &input, &output) {
+      let mut result = None;
+      for engine in [primary_engine(), backup_engine()] {
+         let takes = is_decoded || input == "auto" || (lists(&engine, &input) && lists(&engine, &output));
+         if !takes || !ENGINES.iter().any(|(id, _)| *id == engine) {
             continue;
          }
-         last.clone_from(&engine);
-         result = run_engine(&engine, &stripped, &input, &output).await;
-         match &result {
-            Ok(_) => break,
-            Err(err) => write(Level::Warn, &format!("{engine}: {err}")),
+         toast(&format!("{} ({}) - {}", t("toast_translating"), engine_name(&engine), t("please_wait")));
+         match engines::run(&engine, &stripped, &input, &output).await {
+            Ok(found) => {
+               result = Some(found);
+               break;
+            },
+            Err(status) => {
+               write(Level::Warn, &format!("{engine}: {status}"));
+               toast(&error_toast(&engine, status));
+            },
          }
       }
-      let name = ENGINES.iter().find(|(id, _)| *id == last).map_or(last.as_str(), |(_, n)| n);
-      let (text, detected) = result.map_err(|_| {
-         format!("{} ({name}) - {}. {}", t("toast_translating_failed"), t("toast_translating_tryanother"), t("error_serverdown"))
-      })?;
+      let (text, detected) = result?;
       if let Some(detected) = detected {
          input = detected;
       }
@@ -797,31 +672,28 @@ async fn translate_text(text: &str, sent: bool, forced: Option<String>) -> Resul
    };
    let translated = add_exceptions(translated, &excepts);
    if translated.trim() == text.trim() {
-      return Ok(None);
+      return None;
    }
-   let input = input_name.unwrap_or_else(|| {
-      if input == "auto" { t("detect_language").to_owned() } else { language_name(&input) }
-   });
-   Ok(Some(Done {
-      text: translated,
-      input,
+   Some(Done {
+      text:   translated,
+      input:  input_name.unwrap_or_else(|| language_name(&input)),
       output: language_name(&output),
-   }))
+   })
 }
 
 /// The translation followed by the original, quoted or spoilered, as BD formats both directions.
 fn with_original(translation: &str, original: &str) -> String {
-   if read_bool("useSpoilerInOriginal", false) {
-      format!("{translation}\n\n||{original}||")
+   let original = if read_bool("useSpoilerInOriginal", false) {
+      format!("\n\n||{original}||")
    } else {
-      let quoted = original
-         .lines()
-         .filter(|l| !l.trim().is_empty())
-         .map(|l| format!("> *{l}*"))
-         .collect::<Vec<_>>()
-         .join("\n");
-      format!("{translation}\n\n{quoted}")
-   }
+      quoted(original)
+   };
+   format!("{translation}{original}")
+}
+
+fn quoted(original: &str) -> String {
+   let lines = original.split('\n').collect::<Vec<_>>().join("*\n> *");
+   format!("\n\n> *{lines}*").replace("> **\n", "> \n")
 }
 
 // ---- received messages ----
@@ -830,11 +702,15 @@ fn is_translated(id: u64) -> bool {
    TRANSLATED.with_borrow(|list| list.iter().any(|entry| entry.id == id))
 }
 
-fn show(copy: &Message, text: &str) {
+fn publish(copy: &Message) {
+   if let Err(err) = enqueue_update(copy) {
+      write(Level::Warn, &format!("enqueue update: {err:?}"));
+   }
+}
+
+fn set_content(copy: &Message, text: &str) {
    if let Err(err) = copy.set_content(text) {
       write(Level::Warn, &format!("set content: {err:?}"));
-   } else if let Err(err) = enqueue_update(copy) {
-      write(Level::Warn, &format!("enqueue update: {err:?}"));
    }
 }
 
@@ -865,40 +741,65 @@ async fn translate_received(message: &Message, untranslate: bool) {
       });
       if let Some(entry) = removed {
          if entry.below.is_none() {
-            show(&copy, &entry.original);
+            set_content(&copy, &entry.original);
          }
+         for (embed, title) in copy.embeds().iter().zip(entry.titles) {
+            if let Some(title) = title {
+               let _ = embed.set_title(&title);
+            }
+         }
+         publish(&copy);
          invalidate(id);
       }
       return;
    }
    let content = message.content().unwrap_or_default();
-   match translate_text(&content, false, None).await {
-      Ok(Some(done)) => {
-         let below = read_bool("translationBelow", false);
-         let text = if !below && read_bool("showOriginalMessage", false) {
-            with_original(&done.text, &content)
-         } else {
-            done.text
-         };
-         TRANSLATED.with_borrow_mut(|list| {
-            if list.len() >= MAX_TRANSLATED {
-               list.remove(0);
-            }
-            list.push(Translated {
-               id,
-               original: content,
-               label: format!("{} ➝ {}", done.input, done.output),
-               below: below.then(|| text.clone()),
-            });
-         });
-         if !below {
-            show(&copy, &text);
-         }
-         invalidate(id);
-      },
-      Ok(None) => {},
-      Err(err) => toast(&err),
+   let body = if content.trim().is_empty() {
+      None
+   } else {
+      translate_text(&content, false, None).await
+   };
+   let mut titles = Vec::new();
+   let mut from_title = None;
+   for embed in copy.embeds() {
+      let mut replaced = None;
+      if let Some(title) = embed.title()
+         && let Some(done) = translate_text(&title, false, None).await
+         && embed.set_title(&done.text).is_ok()
+      {
+         replaced = Some(title);
+         from_title.get_or_insert(done);
+      }
+      titles.push(replaced);
    }
+   let Some((input, output)) = body.as_ref().or(from_title.as_ref()).map(|d| (d.input.clone(), d.output.clone())) else {
+      return;
+   };
+   let below = read_bool("translationBelow", false);
+   let text = body.map(|done| {
+      if !below && read_bool("showOriginalMessage", false) {
+         with_original(&done.text, &content)
+      } else {
+         done.text
+      }
+   });
+   if !below && let Some(text) = &text {
+      set_content(&copy, text);
+   }
+   publish(&copy);
+   TRANSLATED.with_borrow_mut(|list| {
+      if list.len() >= MAX_TRANSLATED {
+         list.remove(0);
+      }
+      list.push(Translated {
+         id,
+         original: content,
+         titles,
+         label: format!("{input} ➝ {output}"),
+         below: text.filter(|_| below),
+      });
+   });
+   invalidate(id);
 }
 
 // ---- sent messages and the textarea button ----
@@ -932,21 +833,41 @@ fn translate_icon() -> Icon {
    )
 }
 
-fn button_look(on: bool) -> Component {
+/// While translating, the button's tooltip names the sent languages, as BD's does.
+fn button_look(place: &Place) -> Component {
+   let on = is_enabled(place.channel);
+   let label = if on {
+      format!(
+         "{} ➝ {}",
+         language_name(&language(place, true, false)),
+         language_name(&language(place, true, true))
+      )
+   } else {
+      t("translate_your_message").to_owned()
+   };
    Component::Button(Button {
-      label:    t("translate_your_message").to_owned(),
-      icon:     Some(translate_icon()),
-      style:    ButtonStyle::Icon,
-      active:   on,
+      label,
+      icon: Some(translate_icon()),
+      style: ButtonStyle::Icon,
+      active: on,
       disabled: false,
    })
+}
+
+fn refresh_button() {
+   let look = button_look(&current_place());
+   HANDLES.with_borrow(|handles| {
+      if let Some((node, _)) = handles.as_ref().and_then(|h| h.button.as_ref()) {
+         let _ = node.update(&look);
+      }
+   });
 }
 
 fn mount_button() -> Option<(Node, Mounted)> {
    if !read_bool("addTranslateButton", true) {
       return None;
    }
-   let node = Node::create(0, &button_look(is_enabled(current_place().channel))).ok()?;
+   let node = Node::create(TAG_BUTTON, &button_look(&current_place())).ok()?;
    // BD draws the icon in `--status-danger` while a channel is translating.
    let _ = node.set_active_color(Some(DANGER));
    match mount(Slot::ComposerActions.name(), &node) {
@@ -958,132 +879,27 @@ fn mount_button() -> Option<(Node, Mounted)> {
    }
 }
 
-/// A language picked in the dialog, else the settings page's.
-fn chosen(key: &str, default: &str) -> String {
-   storage::get(&format!("choice.{key}"))
-      .filter(|value| !value.is_empty())
-      .unwrap_or_else(|| read_text(key, default))
-}
-
-fn set_chosen(key: &str, value: &str) {
-   if let Err(err) = storage::set(&format!("choice.{key}"), value) {
-      write(Level::Warn, &format!("saving {key}: {err:?}"));
-   }
-}
-
-/// BD's textarea popout. `Err` on builds without Discord's controls.
-fn language_dialog(channel: Option<u64>) -> Result<Mounted, String> {
-   let fail = |err| format!("{err:?}");
-   let root = Node::create(TAG_DIALOG, &Component::Column(Stack {
-      gap:   Space::Sm,
-      align: Align::Stretch,
-      wrap:  false,
-   }))
-   .map_err(fail)?;
-   let enabled = Node::create_checkbox(TAG_TOGGLE, &Checkbox {
-      label:   t("translate_your_message").to_owned(),
-      checked: is_enabled(channel),
-   })
-   .map_err(fail)?;
-   root.insert(&enabled, None);
-   for (tag, (key, label, output, default)) in (TAG_CHOICE..).zip(CHOICES) {
-      let title = Node::create(TAG_DIALOG, &Component::Text(Text {
-         value: t(label).to_owned(),
-         style: TextStyle::Label,
-         color: None,
-      }))
-      .map_err(fail)?;
-      root.insert(&title, None);
-      let select = Node::create_select(tag, &UiSelect {
-         entries:  language_choices(output)
-            .into_iter()
-            .map(|c| SelectEntry {
-               value: c.value,
-               label: c.label,
-            })
-            .collect(),
-         selected: Some(chosen(key, default)),
-      })
-      .map_err(fail)?;
-      root.insert(&select, None);
-   }
-   open_dialog(
-      &Dialog {
-         title:    t("language_dialog_title").to_owned(),
-         subtitle: None,
-         size:     DialogSize::Medium,
-      },
-      &root,
-      None,
-   )
-   .map_err(fail)
-}
-
-fn open_languages(channel: Option<u64>) {
-   match language_dialog(channel) {
-      Ok(mounted) => HANDLES.with_borrow_mut(|handles| {
-         if let Some(handles) = handles {
-            handles.dialog = Some((mounted, channel));
-         }
-      }),
-      Err(err) => {
-         write(Level::Info, &format!("no language dialog: {err}"));
-         toggle(channel);
-      },
-   }
-}
-
-fn dialog_event(tag: u32, event: Event) {
-   match event {
-      Event::Toggled(on) if tag == TAG_TOGGLE => {
-         let channel = HANDLES.with_borrow(|h| h.as_ref().and_then(|h| h.dialog.as_ref()?.1));
-         if is_enabled(channel) != on {
-            toggle(channel);
-         }
-      },
-      Event::Input(value) => {
-         if let Some((key, ..)) = tag.checked_sub(TAG_CHOICE).and_then(|i| CHOICES.get(i as usize)) {
-            set_chosen(key, &value);
-         }
-      },
-      Event::Dismissed if tag == TAG_DIALOG => HANDLES.with_borrow_mut(|handles| {
-         if let Some(handles) = handles {
-            handles.dialog = None;
-         }
-      }),
-      _ => {},
-   }
-}
-
 fn toggle(channel: Option<u64>) {
    let Some(key) = state_key(channel) else {
       return;
    };
    let mut states = enabled_states();
-   let on = !states.contains(&key);
-   if on {
-      states.push(key);
-   } else {
+   if states.contains(&key) {
       states.retain(|state| *state != key);
+   } else {
+      states.push(key);
    }
    let json = format!("[{}]", states.iter().map(|s| json_string(s)).collect::<Vec<_>>().join(","));
-   if let Err(err) = storage::set(ENABLED_STATES, &json) {
-      write(Level::Warn, &format!("saving {ENABLED_STATES}: {err:?}"));
-   }
-   HANDLES.with_borrow(|handles| {
-      if let Some((node, _)) = handles.as_ref().and_then(|h| h.button.as_ref()) {
-         let _ = node.update(&button_look(on));
-      }
-   });
+   store(ENABLED_STATES, &json);
+   refresh_button();
 }
 
 /// BD's onSubmit: a prefix forces its language, else the button state decides.
 fn outgoing(text: &str, channel: u64) -> Option<(String, Option<String>)> {
+   let trimmed = text.trim();
    for (prefix, lang) in prefixes() {
-      if let Some(rest) = text.strip_prefix(prefix.as_str())
-         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-      {
-         return Some((rest.trim_start().to_owned(), Some(lang)));
+      if let Some(rest) = trimmed.strip_prefix(prefix.as_str()) {
+         return Some((rest.trim().to_owned(), Some(lang)));
       }
    }
    is_enabled(Some(channel)).then(|| (text.to_owned(), None))
@@ -1091,13 +907,9 @@ fn outgoing(text: &str, channel: u64) -> Option<(String, Option<String>)> {
 
 async fn send_outgoing(out: Outgoing) {
    let content = match translate_text(&out.body, true, out.forced).await {
-      Ok(Some(done)) if read_bool("sendOriginalMessage", false) => with_original(&done.text, &out.body),
-      Ok(Some(done)) => done.text,
-      Ok(None) => out.body.clone(),
-      Err(err) => {
-         toast(&err);
-         out.body.clone()
-      },
+      Some(done) if read_bool("sendOriginalMessage", false) => with_original(&done.text, &out.body),
+      Some(done) => done.text,
+      None => out.body.clone(),
    };
    let nonce = format!("{}", out.id);
    let body = format!("{{\"content\":{},\"nonce\":{},\"tts\":false}}", json_string(&content), json_string(&nonce));
@@ -1199,35 +1011,57 @@ async fn load_locale() -> bool {
 /// Labels follow the locale, so the page, actions and button are redone once it is known.
 fn relabel() {
    define_page();
-   let actions = register_actions();
+   remount_actions();
+   remount_button();
+}
+
+fn remount_button() {
    let button = mount_button();
    HANDLES.with_borrow_mut(|handles| {
       if let Some(handles) = handles {
-         if let Ok(actions) = actions {
-            handles._actions = actions;
-         }
          handles.button = button;
       }
    });
 }
 
+fn remount_actions() {
+   let actions = register_actions();
+   HANDLES.with_borrow_mut(|handles| {
+      if let (Some(handles), Ok(actions)) = (handles, actions) {
+         handles._actions = actions;
+      }
+   });
+}
+
+/// The message menu rows, after Copy Text as BD puts them, and BD's quick button on hover.
 fn register_actions() -> Result<Vec<Action>, String> {
-   [(TAG_TRANSLATE, "context_messagetranslateoption"), (TAG_UNTRANSLATE, "context_messageuntranslateoption")]
-      .into_iter()
-      .map(|(tag, label)| {
-         add_message_action(tag, &MessageAction {
-            row:         Row {
-               label:  t(label).to_owned(),
-               icon:   Some(translate_icon()),
-               danger: false,
-            },
-            priority:    0,
-            conditional: true,
-            children:    vec![],
-         })
-         .map_err(|err| format!("{err:?}"))
-      })
-      .collect()
+   let quick = read_bool("addQuickTranslateButton", true);
+   let mut actions = Vec::new();
+   for (tag, label) in [(TAG_TRANSLATE, "context_messagetranslateoption"), (TAG_UNTRANSLATE, "context_messageuntranslateoption")] {
+      let action = MessageAction {
+         row:         Row {
+            label:  t(label).to_owned(),
+            // Menus and the toolbar draw Discord's own icons only.
+            icon:   Some(Icon::Mana("Language".to_owned())),
+            danger: false,
+         },
+         priority:    0,
+         conditional: true,
+         children:    vec![],
+      };
+      let row = add_message_action(tag, &action).map_err(|err| format!("{err:?}"))?;
+      if let Err(err) = row.place(MenuSide::After, "copy-text") {
+         write(Level::Info, &format!("menu position: {err:?}"));
+      }
+      actions.push(row);
+      if quick {
+         match add_message_button(tag, &action) {
+            Ok(button) => actions.push(button),
+            Err(err) => write(Level::Info, &format!("no quick translate button: {err:?}")),
+         }
+      }
+   }
+   Ok(actions)
 }
 
 struct Translator;
@@ -1235,7 +1069,7 @@ struct Translator;
 #[sunbird_sdk::plugin(
    grants: [discord_write, rewrite, messages, http],
    description: "Allows you to translate incoming and your outgoing Messages within the Chat",
-   version: "2.9.1",
+   version: "2.10.0",
    author: "Fokiiiiiii (port), DevilBro (original)",
 )]
 impl Plugin for Translator {
@@ -1245,37 +1079,37 @@ impl Plugin for Translator {
       let decorator = decorate(0, Decoration::MessageContent.name(), 0).map_err(|err| format!("{err:?}"))?;
       let handles = Handles {
          _send: hook_send(0),
+         _click: add_message_click(0).ok(),
          _actions: register_actions()?,
          decorator,
          markup: decorate(TAG_BELOW, Decoration::MessageContentMarkup.name(), 0).map_err(|err| format!("{err:?}"))?,
          button: mount_button(),
-         dialog: None,
       };
       HANDLES.set(Some(handles));
       if !known {
          defer(TAG_LOCALE, 0);
       }
+      defer(TAG_WATCH, 0);
       Ok(())
    }
 
    async fn setting_changed(key: String, _value: Value) {
-      if CHOICES.iter().any(|(choice, ..)| *choice == key) {
-         set_chosen(&key, "");
-      }
-      if key == "addTranslateButton" || key == "usePerChatTranslation" {
-         let button = mount_button();
-         HANDLES.with_borrow_mut(|handles| {
-            if let Some(handles) = handles {
-               handles.button = button;
-            }
-         });
+      match key.as_str() {
+         "addTranslateButton" | "usePerChatTranslation" => remount_button(),
+         "addQuickTranslateButton" => remount_actions(),
+         _ => {},
       }
    }
 
    async fn ui_event(tag: u32, event: Event, place: Place) {
       match event {
-         Event::Press => open_languages(place.channel),
-         event => dialog_event(tag, event),
+         Event::Press if tag == TAG_BUTTON => {
+            if let Err(err) = dialog::open() {
+               write(Level::Info, &format!("no settings dialog: {err:?}"));
+               toggle(place.channel);
+            }
+         },
+         event => dialog::event(tag, event),
       }
    }
 
@@ -1284,12 +1118,25 @@ impl Plugin for Translator {
       if tag == TAG_UNTRANSLATE {
          translated
       } else {
-         !translated && message.content().is_some_and(|c| !c.trim().is_empty())
+         !translated
+            && (message.content().is_some_and(|c| !c.trim().is_empty())
+               || message.embeds().iter().any(|e| e.title().is_some()))
       }
    }
 
    async fn message_action(tag: u32, _child: Option<u32>, message: &Message) {
       translate_received(message, tag == TAG_UNTRANSLATE).await;
+   }
+
+   /// A click on "(translated)" or the translation under it names the languages.
+   fn message_clicked(_tag: u32, message: &Message) -> bool {
+      if !matches!(clicked_on(), ClickSpot::Decoration) {
+         return false;
+      }
+      let label = message.id().and_then(|id| {
+         TRANSLATED.with_borrow(|list| list.iter().find(|entry| entry.id == id).map(|entry| entry.label.clone()))
+      });
+      label.inspect(|label| toast(label)).is_some()
    }
 
    fn render(tag: u32, id: u64) -> Option<Rendered> {
@@ -1298,7 +1145,7 @@ impl Plugin for Translator {
          let text = if tag == TAG_BELOW {
             entry.below.clone()?
          } else {
-            format!("({}) {}", t("translated_watermark"), entry.label)
+            format!("({})", t("translated_watermark"))
          };
          Some(Rendered {
             pieces: vec![Piece {
@@ -1337,6 +1184,16 @@ impl Plugin for Translator {
    }
 
    async fn deferred(tag: u32, id: u64) {
+      if tag == TAG_WATCH {
+         // The host has no channel-switch event, and the button's red state is per channel.
+         sleep(500).await;
+         let channel = current_place().channel;
+         if CHANNEL.replace(channel) != channel {
+            refresh_button();
+         }
+         defer(TAG_WATCH, 0);
+         return;
+      }
       if tag == TAG_LOCALE {
          for _ in 0..LOCALE_TRIES {
             sleep(1000).await;
@@ -1384,6 +1241,11 @@ mod tests {
       assert_eq!(decode_special(&encode_special("morse", "sos sos")).unwrap().1, "sos sos");
       assert_eq!(decode_special(&encode_special("braille", "abc")).unwrap().1, "abc");
       assert!(decode_special("hello there").is_none());
+   }
+
+   #[test]
+   fn originals_are_quoted_as_bd_does() {
+      assert_eq!(quoted("a\n\nb"), "\n\n> *a*\n> \n> *b*");
    }
 
    #[test]
