@@ -108,7 +108,7 @@ pub const LANGUAGES: [(&str, &str); 109] = [
    ("vi", "Vietnamese / Tiếng Việt Nam"),
    ("cy", "Welsh / Cymraeg"),
    ("xh", "Xhosa"),
-   ("yi", "Yiddish / ייִדיש ייִדיש‬"),
+   ("yi", "Yiddish / ייִדיש ייִדיש"),
    ("yo", "Yoruba / Èdè Yorùbá"),
    ("zu", "Zulu"),
 ];
