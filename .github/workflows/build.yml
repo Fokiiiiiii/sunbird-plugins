@@ -111,8 +111,13 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # plugin-pack only builds the wasm, so the translator's tests run here, on the host target.
+      # From outside the repo: .cargo/config.toml's build-std cannot build tests.
       - name: Test translator
-        run: cargo test --locked -p translator --target x86_64-unknown-linux-gnu
+        run: |
+          channel=$(grep -oP 'channel = "\K[^"]+' rust-toolchain.toml)
+          cd "$RUNNER_TEMP"
+          cargo "+$channel" test --locked --manifest-path "$GITHUB_WORKSPACE/translator/Cargo.toml" \
+            --target x86_64-unknown-linux-gnu
       - name: Install wasm-opt
         run: |
           cd "$RUNNER_TEMP"
