@@ -14,7 +14,8 @@ pub fn remove_exceptions(text: &str, sent: bool, starts: &[String]) -> (String, 
       for word in text.split(' ') {
          let kept = word.chars().any(is_emoji)
             || ["<@!", "<#", ":", "<:", "<a:", "@", "#"].iter().any(|p| word.starts_with(p))
-            || starts.iter().any(|s| word.starts_with(s.as_str()));
+            // A word start alone is not one, or `add_exceptions` would drop it.
+            || word.chars().count() > 1 && starts.iter().any(|s| word.starts_with(s.as_str()));
          if kept {
             words.push(format!("{{{{{}}}}}", excepts.len()));
             excepts.push(word.to_owned());
@@ -180,6 +181,7 @@ mod tests {
       let (text, excepts, any) = remove_exceptions("say !hello", true, &starts);
       assert!(any);
       assert_eq!(add_exceptions(text, &excepts, &starts), "say hello");
+      assert!(remove_exceptions("wow !", true, &starts).1.is_empty());
    }
 
    #[test]
