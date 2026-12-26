@@ -110,12 +110,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The plugin crate only compiles for wasm (the SDK's allocator), so its host-free modules are
-      # tested through their own root.
-      - name: Test translator
+      # The plugin crates only compile for wasm (the SDK's allocator), so their host-free modules
+      # are tested through their own roots.
+      - name: Test plugin logic
         run: |
-          rustc --edition 2024 --test translator/host_tests.rs -o "$RUNNER_TEMP/translator-tests"
-          "$RUNNER_TEMP/translator-tests"
+          for root in */host_tests.rs; do
+            rustc --edition 2024 --test "$root" -o "$RUNNER_TEMP/host-tests"
+            "$RUNNER_TEMP/host-tests"
+          done
       - name: Install wasm-opt
         run: |
           cd "$RUNNER_TEMP"

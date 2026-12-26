@@ -1,10 +1,12 @@
 //! Port of the BetterDiscord plugin "WhoReacted" (../WhoReacted.plugin.js, 1.1.0).
 //!
-//! Same settings, defaults, filters, thresholds, auto-loading and strings (en/ja by Discord's
-//! locale). Phoenix draws plugin decorations under a message as text on Desktop (icons only
-//! in member/author/channel decorations), so instead of avatars inside each reaction pill
-//! the reactors show under the message as `👍 Alice, Bob +3`. The avatar size, overlap and
-//! gap sliders and the settings preview only shape BD's avatars, so they have no equivalent.
+//! Same settings, defaults, ranges, filters, thresholds, visible-only loading and strings (en/ja
+//! by Discord's locale). Phoenix decorates a message with text, not images, so instead of avatars
+//! in each pill every reaction gets a line under its message (`👍 Alice, Bob +3`), and a click on
+//! a line lists its reactors with their avatars. BD's overlap and gap sliders and its settings
+//! preview only shape the inline avatars, so they have no equivalent.
+
+mod pure;
 
 use std::{
    cell::{
@@ -14,6 +16,13 @@ use std::{
    collections::VecDeque,
 };
 
+use pure::{
+   avatar_url,
+   encode,
+   exceeds,
+   line,
+   split_count,
+};
 use sunbird::plugin::{
    discord::{
       Interceptor,
@@ -23,7 +32,10 @@ use sunbird::plugin::{
       get as discord_get,
       observe,
    },
-   entities::Body,
+   entities::{
+      Body,
+      Message,
+   },
    gateway::{
       Filter,
       Payload,
@@ -41,18 +53,39 @@ use sunbird::plugin::{
       write,
    },
    settings::{
+      Field,
+      FieldKind,
       Kind,
-      Spec,
+      Slider as Range,
       SwitchSpec,
       Value,
-      define,
+      define_page as define,
       get,
    },
+   stores::drawn_message,
    ui::{
+      Align,
+      ClickSpot,
+      Component,
       Decorator,
+      Dialog,
+      DialogSize,
+      Image,
+      Mounted,
+      Node,
       Piece,
       Rendered,
+      Scroll,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
+      UiError,
+      add_message_click,
+      clicked_decoration,
+      clicked_on,
       decorate,
+      open_dialog,
    },
 };
 use sunbird_sdk::{
@@ -60,11 +93,26 @@ use sunbird_sdk::{
    Decoration,
 };
 
-const MAX_CACHE: usize = 500;
+const MAX_CACHE: usize = 1000;
 const FETCH_INTERVAL_MS: u32 = 300;
 const FETCHED_MAX: usize = 500;
-const TAG_RETRY: u32 = 1;
 const RETRIES: u32 = 120;
+/// `deferred`.
+const TAG_LOCALE: u32 = 1;
+const TAG_DRAIN: u32 = 2;
+/// Gateway events, in `EVENTS` order; from `TAG_RELATIONSHIP` the block list changed.
+const TAG_REMOVE: u32 = 1;
+const TAG_REMOVE_ALL: u32 = 2;
+const TAG_REMOVE_EMOJI: u32 = 3;
+const TAG_RELATIONSHIP: u32 = 4;
+const EVENTS: [&str; 6] = [
+   "MESSAGE_REACTION_ADD",
+   "MESSAGE_REACTION_REMOVE",
+   "MESSAGE_REACTION_REMOVE_ALL",
+   "MESSAGE_REACTION_REMOVE_EMOJI",
+   "RELATIONSHIP_ADD",
+   "RELATIONSHIP_REMOVE",
+];
 
 // ---- strings (BD's STRINGS table, en/ja) ----
 
@@ -79,6 +127,10 @@ fn t(key: &str) -> &'static str {
    match key {
       "max" if ja => "アバター: 1つのリアクションに表示する数",
       "max" => "Avatars: Avatars per reaction",
+      "avatarSize" if ja => "アバター: サイズ",
+      "avatarSize" => "Avatars: Size",
+      "avatarSizeNote" if ja => "行をクリックして開く一覧のアバターの大きさです。",
+      "avatarSizeNote" => "The size of the avatars in the list a click on a line opens.",
       "hideSelf" if ja => "表示しない人: 自分",
       "hideSelf" => "Hide: Yourself",
       "hideBots" if ja => "表示しない人: ボット",
@@ -87,20 +139,20 @@ fn t(key: &str) -> &'static str {
       "hideBlocked" => "Hide: Blocked users",
       "autoFetch" if ja => "読み込み: リアクションした人を自動で読み込む",
       "autoFetch" => "Loading: Load reactors automatically",
-      "autoFetchNote" if ja => "画面に見えているリアクションだけを1件ずつ読み込み、マウスを乗せなくてもアバターを表示します。",
-      "autoFetchNote" => "Loads who reacted for the reactions on screen, one request at a time, so avatars show without hovering.",
+      "autoFetchNote" if ja => "画面に見えているリアクションだけを1件ずつ読み込み、マウスを乗せなくても表示します。",
+      "autoFetchNote" => "Loads who reacted for the reactions on screen, one request at a time, so they show without hovering.",
       "emojiThreshold" if ja => "リアクションが多いメッセージ: 絵文字の種類",
       "emojiThreshold" => "Messages with many reactions: Kinds of emoji",
-      "emojiThresholdNote" if ja => "絵文字の種類がこの数を超えるメッセージではアバターを表示しません。（0 でオフ）",
-      "emojiThresholdNote" => "Hide avatars on messages with more kinds of emoji than this. (0 = Off)",
+      "emojiThresholdNote" if ja => "絵文字の種類がこの数を超えるメッセージでは表示しません。（0 でオフ）",
+      "emojiThresholdNote" => "Hide reactors on messages with more kinds of emoji than this. (0 = Off)",
       "reactionsTotalThreshold" if ja => "リアクションが多いメッセージ: リアクションの合計",
       "reactionsTotalThreshold" => "Messages with many reactions: Total reactions",
-      "reactionsTotalThresholdNote" if ja => "リアクションの合計がこの数を超えるメッセージではアバターを表示しません。（0 でオフ）",
-      "reactionsTotalThresholdNote" => "Hide avatars on messages with more reactions in total than this. (0 = Off)",
+      "reactionsTotalThresholdNote" if ja => "リアクションの合計がこの数を超えるメッセージでは表示しません。（0 でオフ）",
+      "reactionsTotalThresholdNote" => "Hide reactors on messages with more reactions in total than this. (0 = Off)",
       "reactionsPerEmojiThreshold" if ja => "リアクションが多いメッセージ: 1つの絵文字のリアクション数",
       "reactionsPerEmojiThreshold" => "Messages with many reactions: Reactions on one emoji",
-      "reactionsPerEmojiThresholdNote" if ja => "1つの絵文字のリアクションがこの数を超えるとアバターを表示しません。（0 でオフ）",
-      "reactionsPerEmojiThresholdNote" => "Hide avatars when a single emoji has more reactions than this. (0 = Off)",
+      "reactionsPerEmojiThresholdNote" if ja => "1つの絵文字のリアクションがこの数を超えると表示しません。（0 でオフ）",
+      "reactionsPerEmojiThresholdNote" => "Hide reactors when a single emoji has more reactions than this. (0 = Off)",
       _ => "",
    }
 }
@@ -111,44 +163,51 @@ fn more(n: u32) -> String {
 
 // ---- settings (BD's defaults and slider ranges) ----
 
-/// (key, default, min, max)
-const NUMBERS: [(&str, f64, f64, f64); 4] = [
-   ("max", 6.0, 1.0, 20.0),
-   ("emojiThreshold", 10.0, 0.0, 20.0),
-   ("reactionsTotalThreshold", 500.0, 0.0, 10000.0),
-   ("reactionsPerEmojiThreshold", 100.0, 0.0, 500.0),
+/// (key, default, min, max, step)
+const NUMBERS: [(&str, f64, f64, f64, f64); 5] = [
+   ("max", 6.0, 1.0, 20.0, 1.0),
+   ("avatarSize", 20.0, 8.0, 48.0, 1.0),
+   ("emojiThreshold", 10.0, 0.0, 20.0, 1.0),
+   ("reactionsTotalThreshold", 500.0, 0.0, 10000.0, 10.0),
+   ("reactionsPerEmojiThreshold", 100.0, 0.0, 500.0, 5.0),
 ];
 
+fn number_range(key: &str) -> (f64, f64, f64, f64) {
+   NUMBERS
+      .iter()
+      .find(|n| n.0 == key)
+      .map_or((0.0, 0.0, 0.0, 1.0), |&(_, default, min, max, step)| (default, min, max, step))
+}
+
+fn field(key: &str, note: Option<&str>, kind: FieldKind) -> Field {
+   Field {
+      key: key.to_owned(),
+      title: t(key).to_owned(),
+      description: note.map(|k| t(k).to_owned()),
+      kind,
+   }
+}
+
+fn slider(key: &str, note: Option<&str>) -> Field {
+   let (default, min, max, step) = number_range(key);
+   field(key, note, FieldKind::Slider(Range { default, min, max, step }))
+}
+
+fn switch(key: &str, note: Option<&str>, default: bool) -> Field {
+   field(key, note, FieldKind::Basic(Kind::Switch(SwitchSpec { default, holds: None })))
+}
+
 fn define_page() {
-   let number = |key: &str, note: Option<&str>| {
-      let default = NUMBERS.iter().find(|n| n.0 == key).map_or(0.0, |n| n.1);
-      Spec {
-         key:         key.to_owned(),
-         title:       t(key).to_owned(),
-         description: note.map(|k| t(k).to_owned()),
-         kind:        Kind::Number(default),
-      }
-   };
-   let switch = |key: &str, note: Option<&str>, default: bool| {
-      Spec {
-         key:         key.to_owned(),
-         title:       t(key).to_owned(),
-         description: note.map(|k| t(k).to_owned()),
-         kind:        Kind::Switch(SwitchSpec {
-            default,
-            holds: None,
-         }),
-      }
-   };
    define(&[
-      number("max", None),
+      slider("max", None),
+      slider("avatarSize", Some("avatarSizeNote")),
       switch("hideSelf", None, false),
       switch("hideBots", None, false),
       switch("hideBlocked", None, false),
       switch("autoFetch", Some("autoFetchNote"), true),
-      number("emojiThreshold", Some("emojiThresholdNote")),
-      number("reactionsTotalThreshold", Some("reactionsTotalThresholdNote")),
-      number("reactionsPerEmojiThreshold", Some("reactionsPerEmojiThresholdNote")),
+      slider("emojiThreshold", Some("emojiThresholdNote")),
+      slider("reactionsTotalThreshold", Some("reactionsTotalThresholdNote")),
+      slider("reactionsPerEmojiThreshold", Some("reactionsPerEmojiThresholdNote")),
    ]);
 }
 
@@ -161,7 +220,7 @@ fn setting_bool(key: &str, default: bool) -> bool {
 
 /// A number setting clamped to BD's slider range.
 fn setting_u32(key: &str) -> u32 {
-   let (_, default, min, max) = NUMBERS.iter().copied().find(|n| n.0 == key).unwrap_or((key, 0.0, 0.0, 0.0));
+   let (default, min, max, _) = number_range(key);
    let value = match get(key) {
       Value::Number(n) if n.is_finite() => n,
       _ => default,
@@ -173,21 +232,33 @@ fn setting_u32(key: &str) -> u32 {
 
 #[derive(Clone)]
 struct Reactor {
-   id:   u64,
-   name: String,
-   bot:  bool,
+   id:     u64,
+   name:   String,
+   bot:    bool,
+   avatar: String,
 }
 
-struct Reaction {
-   /// The emoji as the reactions endpoint takes it: `name` or `name:id`.
+#[derive(Clone)]
+struct Emoji {
+   /// As the reactions endpoint takes it: `name` or `name:id`.
    key:   String,
+   /// As markup, so custom emojis draw as images.
    label: String,
+   /// As plain text.
+   title: String,
+}
+
+/// One of BD's pills: an emoji's normal and super reactions are apart.
+struct Reaction {
+   emoji: Emoji,
+   burst: bool,
    count: u32,
    users: Vec<Reactor>,
 }
 
 struct Entry {
    message:   u64,
+   channel:   u64,
    reactions: Vec<Reaction>,
 }
 
@@ -195,10 +266,12 @@ thread_local! {
    static LANG: Cell<Lang> = const { Cell::new(Lang::En) };
    static CACHE: RefCell<VecDeque<Entry>> = const { RefCell::new(VecDeque::new()) };
    static BLOCKED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-   static FETCHED: RefCell<VecDeque<(u64, String)>> = const { RefCell::new(VecDeque::new()) };
-   static QUEUE: RefCell<VecDeque<(u64, u64, String)>> = const { RefCell::new(VecDeque::new()) };
+   static FETCHED: RefCell<VecDeque<(u64, String, bool)>> = const { RefCell::new(VecDeque::new()) };
+   static QUEUE: RefCell<VecDeque<(u64, u64, String, bool)>> = const { RefCell::new(VecDeque::new()) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static CLICK: RefCell<Option<Mounted>> = const { RefCell::new(None) };
+   static DIALOG: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static SUBS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static OBSERVER: RefCell<Option<Interceptor>> = const { RefCell::new(None) };
 }
@@ -211,75 +284,118 @@ fn invalidate(message: Option<u64>) {
    });
 }
 
-fn emoji_of(emoji: &Json) -> (String, String) {
+fn emoji_of(emoji: &Json) -> Emoji {
    let name = emoji.get("name").and_then(|v| v.text()).unwrap_or_default();
    match emoji.get("id").and_then(|v| v.text()).filter(|id| !id.is_empty()) {
-      Some(id) => (format!("{name}:{id}"), format!(":{name}:")),
-      None => (name.clone(), name),
+      Some(id) => {
+         let animated = emoji.get("animated").and_then(|v| v.boolean()).unwrap_or(false);
+         Emoji {
+            key:   format!("{name}:{id}"),
+            label: format!("<{}:{name}:{id}>", if animated { "a" } else { "" }),
+            title: format!(":{name}:"),
+         }
+      },
+      None => Emoji { key: name.clone(), label: name.clone(), title: name },
    }
 }
 
 fn user_of(user: &Json) -> Option<Reactor> {
    let id = user.get("id")?.unsigned()?;
-   let name = user
-      .get("global_name")
-      .and_then(|v| v.text())
-      .filter(|s| !s.is_empty())
-      .or_else(|| user.get("username").and_then(|v| v.text()))
-      .unwrap_or_else(|| id.to_string());
-   let bot = user.get("bot").and_then(|v| v.boolean()).unwrap_or(false);
+   let text = |key: &str| user.get(key).and_then(|v| v.text()).filter(|s| !s.is_empty());
    Some(Reactor {
       id,
-      name,
-      bot,
+      name: text("global_name").or_else(|| text("username")).unwrap_or_else(|| id.to_string()),
+      bot: user.get("bot").and_then(|v| v.boolean()).unwrap_or(false),
+      avatar: avatar_url(id, text("avatar").as_deref(), &text("discriminator").unwrap_or_default()),
    })
 }
 
-/// Runs `f` on the message's entry, making it when `channel` is known.
-fn with_entry<R>(message: u64, channel: Option<u64>, f: impl FnOnce(&mut Entry) -> R) -> Option<R> {
-   CACHE.with_borrow_mut(|cache| {
-      if let Some(entry) = cache.iter_mut().find(|e| e.message == message) {
-         return Some(f(entry));
+/// The pills of a message's `reactions`.
+fn pills(reactions: &Json) -> Vec<(Emoji, bool, u32)> {
+   let number = |value: &Json, key: &str| value.get(key).and_then(|n| n.unsigned()).map(|n| n as u32);
+   let mut pills = Vec::new();
+   for reaction in reactions.items() {
+      let Some(emoji) = reaction.get("emoji").map(|e| emoji_of(&e)) else {
+         continue;
+      };
+      let details = reaction.get("count_details");
+      let (normal, burst) = split_count(
+         number(&reaction, "count").unwrap_or(0),
+         details.as_ref().and_then(|d| number(d, "normal")),
+         details.as_ref().and_then(|d| number(d, "burst")),
+      );
+      if normal > 0 {
+         pills.push((emoji.clone(), false, normal));
       }
-      channel?;
+      if burst > 0 {
+         pills.push((emoji, true, burst));
+      }
+   }
+   pills
+}
+
+/// Records a message's pills, keeping the people already loaded.
+fn store(message: u64, channel: u64, pills: Vec<(Emoji, bool, u32)>) {
+   CACHE.with_borrow_mut(|cache| {
+      let at = cache.iter().position(|e| e.message == message);
+      let mut old = at.and_then(|at| cache.remove(at)).map(|e| e.reactions).unwrap_or_default();
+      let reactions = pills
+         .into_iter()
+         .map(|(emoji, burst, count)| {
+            let users = old
+               .iter()
+               .position(|r| r.emoji.key == emoji.key && r.burst == burst)
+               .map(|i| old.swap_remove(i).users)
+               .unwrap_or_default();
+            Reaction { emoji, burst, count, users }
+         })
+         .collect();
       if cache.len() >= MAX_CACHE {
          cache.pop_front();
       }
-      cache.push_back(Entry {
-         message,
-         reactions: Vec::new(),
-      });
-      cache.back_mut().map(f)
-   })
+      cache.push_back(Entry { message, channel, reactions });
+   });
 }
 
-fn reaction_mut<'a>(entry: &'a mut Entry, key: &str, label: &str) -> &'a mut Reaction {
-   if let Some(at) = entry.reactions.iter().position(|r| r.key == key) {
-      return &mut entry.reactions[at];
+/// The reactions of a message no response has told us about, from Discord's drawn copy.
+fn seed(message: u64) {
+   if CACHE.with_borrow(|c| c.iter().any(|e| e.message == message)) {
+      return;
    }
-   entry.reactions.push(Reaction {
-      key:   key.to_owned(),
-      label: label.to_owned(),
-      count: 0,
-      users: Vec::new(),
+   let Some(drawn) = drawn_message(message) else {
+      return;
+   };
+   if let Some(channel) = drawn.channel() {
+      store(message, channel, drawn.json().get("reactions").map(|r| pills(&r)).unwrap_or_default());
+   }
+}
+
+fn update(message: u64, f: impl FnOnce(&mut Entry)) {
+   CACHE.with_borrow_mut(|cache| {
+      if let Some(entry) = cache.iter_mut().find(|e| e.message == message) {
+         f(entry);
+      }
    });
-   entry.reactions.last_mut().expect("just pushed")
 }
 
 // ---- BD's rules ----
 
-/// BD's `_isHidden`: too many kinds, too many in total, or too many on one emoji.
+/// BD's `_exceedsReactionThresholds`.
 fn hidden(entry: &Entry) -> bool {
-   let kinds = setting_u32("emojiThreshold");
-   if kinds > 0 && entry.reactions.len() > kinds as usize {
-      return true;
+   let mut kinds: Vec<(&str, u32)> = Vec::new();
+   for reaction in &entry.reactions {
+      match kinds.iter_mut().find(|k| k.0 == reaction.emoji.key) {
+         Some(kind) => kind.1 += reaction.count,
+         None => kinds.push((&reaction.emoji.key, reaction.count)),
+      }
    }
-   let total = setting_u32("reactionsTotalThreshold");
-   if total > 0 && entry.reactions.iter().map(|r| r.count).sum::<u32>() > total {
-      return true;
-   }
-   let per = setting_u32("reactionsPerEmojiThreshold");
-   per > 0 && entry.reactions.iter().any(|r| r.count > per)
+   let counts: Vec<u32> = kinds.iter().map(|k| k.1).collect();
+   exceeds(
+      &counts,
+      setting_u32("emojiThreshold"),
+      setting_u32("reactionsTotalThreshold"),
+      setting_u32("reactionsPerEmojiThreshold"),
+   )
 }
 
 fn visible(users: &[Reactor]) -> Vec<&Reactor> {
@@ -296,89 +412,53 @@ fn visible(users: &[Reactor]) -> Vec<&Reactor> {
    })
 }
 
-/// BD's `_Reactors`: up to `max` people, then `+N` for the rest of the reaction's count.
-fn line(reaction: &Reaction, max: usize) -> Option<String> {
-   let users = visible(&reaction.users);
-   let shown: Vec<&str> = users.iter().take(max.min(reaction.count as usize)).map(|u| u.name.as_str()).collect();
-   let remaining = (reaction.count as usize).saturating_sub(shown.len());
-   if shown.is_empty() && remaining == 0 {
-      return None;
-   }
-   let mut text = format!("{} {}", reaction.label, shown.join(", "));
-   if remaining > 0 {
-      text.push_str(&format!(" +{remaining} ({})", more(remaining as u32)));
-   }
-   Some(text)
-}
+// ---- loading (BD's fetch queue: what is on screen, one request at a time, 300 ms apart) ----
 
-fn render_entry(entry: &Entry) -> Option<Rendered> {
-   if hidden(entry) {
-      return None;
-   }
-   let max = setting_u32("max") as usize;
-   // Without any loaded person there is nothing BD would draw either.
-   let lines: Vec<String> = entry
-      .reactions
-      .iter()
-      .filter(|r| !visible(&r.users).is_empty())
-      .filter_map(|r| line(r, max))
-      .collect();
-   if lines.is_empty() {
-      return None;
-   }
-   Some(Rendered {
-      pieces: vec![Piece {
-         text:  lines.join("   "),
-         color: None,
-         icons: Vec::new(),
-      }],
-      tint:   None,
-   })
-}
-
-// ---- loading (BD's fetch queue: one request at a time, 300 ms apart) ----
-
-fn first_fetch(message: u64, key: &str) -> bool {
+fn first_fetch(message: u64, key: &str, burst: bool) -> bool {
    FETCHED.with_borrow_mut(|done| {
-      if done.iter().any(|(m, k)| *m == message && k == key) {
+      if done.iter().any(|(m, k, b)| *m == message && k == key && *b == burst) {
          return false;
       }
       if done.len() >= FETCHED_MAX {
          done.pop_front();
       }
-      done.push_back((message, key.to_owned()));
+      done.push_back((message, key.to_owned(), burst));
       true
    })
 }
 
-fn enqueue(channel: u64, message: u64, key: String) {
-   if setting_bool("autoFetch", true) && first_fetch(message, &key) {
-      QUEUE.with_borrow_mut(|q| q.push_back((channel, message, key)));
+fn forget(message: u64, key: &str, burst: bool) {
+   FETCHED.with_borrow_mut(|done| done.retain(|(m, k, b)| !(*m == message && k == key && *b == burst)));
+}
+
+/// Queues the people of a drawn message that are not loaded yet.
+fn want(entry: &Entry) {
+   if !setting_bool("autoFetch", true) {
+      return;
+   }
+   let max = setting_u32("max");
+   for reaction in &entry.reactions {
+      if reaction.users.len() < reaction.count.min(max) as usize
+         && first_fetch(entry.message, &reaction.emoji.key, reaction.burst)
+      {
+         let wanted = (entry.channel, entry.message, reaction.emoji.key.clone(), reaction.burst);
+         QUEUE.with_borrow_mut(|q| q.push_back(wanted));
+      }
    }
 }
 
-fn encode(input: &str) -> String {
-   input
-      .bytes()
-      .map(|b| {
-         if b.is_ascii_alphanumeric() || b"-_.~:".contains(&b) {
-            (b as char).to_string()
-         } else {
-            format!("%{b:02X}")
-         }
-      })
-      .collect()
-}
-
-async fn fetch(channel: u64, message: u64, key: &str) {
-   let limit = (setting_u32("max") * 2).min(100);
-   let path = format!("/channels/{channel}/messages/{message}/reactions/{}?limit={limit}", encode(key));
+async fn fetch(channel: u64, message: u64, key: &str, burst: bool) {
+   let path = format!(
+      "/channels/{channel}/messages/{message}/reactions/{}?limit=100&type={}",
+      encode(key),
+      u8::from(burst)
+   );
    for _ in 0..2 {
       let resp = match discord_get(path.clone()).await {
          Ok(resp) => resp,
          Err(err) => {
             write(Level::Warn, &format!("reactors: {err:?}"));
-            return;
+            break;
          },
       };
       if resp.status == 429 {
@@ -387,26 +467,31 @@ async fn fetch(channel: u64, message: u64, key: &str) {
          continue;
       }
       if resp.status != 200 {
+         write(Level::Warn, &format!("reactors: HTTP {}", resp.status));
          return;
       }
       let users: Vec<Reactor> =
          Json::parse(&resp.body).map(|j| j.items().iter().filter_map(user_of).collect()).unwrap_or_default();
-      with_entry(message, Some(channel), |entry| {
-         let reaction = reaction_mut(entry, key, key);
-         reaction.count = reaction.count.max(users.len() as u32);
-         reaction.users = users;
+      update(message, |entry| {
+         if let Some(reaction) = entry.reactions.iter_mut().find(|r| r.emoji.key == key && r.burst == burst) {
+            reaction.count = reaction.count.max(users.len() as u32);
+            reaction.users = users;
+         }
       });
       invalidate(Some(message));
       return;
    }
+   // Not loaded (rate limit or no connection): a later draw asks again.
+   forget(message, key, burst);
 }
 
 async fn drain() {
    if BUSY.replace(true) {
       return;
    }
-   while let Some((channel, message, key)) = QUEUE.with_borrow_mut(VecDeque::pop_front) {
-      fetch(channel, message, &key).await;
+   // Newest first, as BD: what was drawn last is what is being looked at.
+   while let Some((channel, message, key, burst)) = QUEUE.with_borrow_mut(VecDeque::pop_back) {
+      fetch(channel, message, &key, burst).await;
       sleep(FETCH_INTERVAL_MS).await;
    }
    BUSY.set(false);
@@ -426,6 +511,39 @@ async fn load_blocked() {
       })
       .unwrap_or_default();
    BLOCKED.set(ids);
+}
+
+// ---- the list a click opens ----
+
+fn label(value: String, style: TextStyle) -> Result<Node, UiError> {
+   Node::create(0, &Component::Text(Text { value, style, color: None }))
+}
+
+/// The people of one line with their avatars. False when there is no such line.
+fn show_reactors(message: u64, at: usize) -> Result<bool, UiError> {
+   let found = CACHE.with_borrow(|cache| {
+      let reaction = cache.iter().find(|e| e.message == message)?.reactions.get(at)?;
+      let users: Vec<Reactor> = visible(&reaction.users).into_iter().cloned().collect();
+      Some((format!("{} {}", reaction.emoji.title, reaction.count), reaction.count, users))
+   });
+   let Some((title, count, users)) = found else {
+      return Ok(false);
+   };
+   let list = Node::create(0, &Component::Scroll(Scroll { max_height: Some(420), columns: 1 }))?;
+   let size = setting_u32("avatarSize");
+   let remaining = count.saturating_sub(users.len() as u32);
+   for user in users {
+      let row = Node::create(0, &Component::Row(Stack { gap: Space::Sm, align: Align::Center, wrap: false }))?;
+      row.insert(&Node::create(0, &Component::Image(Image { url: user.avatar, width: size, height: size }))?, None);
+      row.insert(&label(user.name, TextStyle::Body)?, None);
+      list.insert(&row, None);
+   }
+   if remaining > 0 {
+      list.insert(&label(format!("+{remaining} ({})", more(remaining)), TextStyle::Muted)?, None);
+   }
+   let dialog = Dialog { title, subtitle: None, size: DialogSize::Small };
+   DIALOG.set(Some(open_dialog(&dialog, &list, None)?));
+   Ok(true)
 }
 
 // ---- Discord's locale, as BD reads `document.documentElement.lang` ----
@@ -512,8 +630,9 @@ struct WhoReacted;
 
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_read],
-   description: "Shows the names of the people who reacted under each message",
-   version: "1.1.0",
+   description: "Shows who reacted under each message; click a line for their avatars",
+   version: "1.2.0",
+   min_sunbird: "2026.12.19.2012",
    author: "Fokiiiiiii (modernized rewrite), jaimeadf (original)",
 )]
 impl Plugin for WhoReacted {
@@ -524,24 +643,33 @@ impl Plugin for WhoReacted {
          guild:   None,
          author:  None,
       };
-      let add = subscribe(0, "MESSAGE_REACTION_ADD", all).map_err(|e| format!("{e:?}"))?;
-      let remove = subscribe(1, "MESSAGE_REACTION_REMOVE", all).map_err(|e| format!("{e:?}"))?;
-      SUBS.set(vec![add, remove]);
+      let mut subs = Vec::new();
+      for (tag, event) in (0_u32..).zip(EVENTS) {
+         subs.push(subscribe(tag, event, all).map_err(|e| format!("{e:?}"))?);
+      }
+      SUBS.set(subs);
       OBSERVER.set(Some(observe(0, &Route {
          method:   Some(Method::Get),
          endpoint: Api::Messages.into(),
       })));
-      DECORATOR.set(Some(decorate(0, Decoration::MessageContent.name(), 0).map_err(|e| e.name().to_owned())?));
+      DECORATOR.set(Some(
+         decorate(0, Decoration::MessageContentMarkup.name(), 0).map_err(|e| e.name().to_owned())?,
+      ));
+      CLICK.set(Some(add_message_click(0).map_err(|e| e.name().to_owned())?));
       if load_locale().await {
          load_blocked().await;
       } else {
-         defer(TAG_RETRY, 0);
+         defer(TAG_LOCALE, 0);
       }
       Ok(())
    }
 
-   /// The locale and blocked list, once the session is up.
-   async fn deferred(_tag: u32, _id: u64) {
+   async fn deferred(tag: u32, _id: u64) {
+      if tag == TAG_DRAIN {
+         drain().await;
+         return;
+      }
+      // The locale and blocked list, once the session is up.
       for _ in 0..RETRIES {
          sleep(1000).await;
          if load_locale().await {
@@ -555,10 +683,14 @@ impl Plugin for WhoReacted {
       if key == "hideBlocked" {
          load_blocked().await;
       }
+      if key == "autoFetch" {
+         QUEUE.with_borrow_mut(VecDeque::clear);
+         FETCHED.with_borrow_mut(VecDeque::clear);
+      }
       invalidate(None);
    }
 
-   /// Messages Discord loads: their reaction counts, and reactors to load.
+   /// Messages Discord loads: their reaction counts.
    async fn discord_response(_tag: u32, request: Request, status: u16, body: &Body) {
       let (200, Some(channel), Some(json)) = (status, request.channel, body.json()) else {
          return;
@@ -567,83 +699,115 @@ impl Plugin for WhoReacted {
          let Some(id) = message.get("id").and_then(|v| v.unsigned()) else {
             continue;
          };
-         let reactions = message.get("reactions").map(|r| r.items()).unwrap_or_default();
-         if reactions.is_empty() {
-            continue;
+         let pills = message.get("reactions").map(|r| pills(&r)).unwrap_or_default();
+         if !pills.is_empty() || CACHE.with_borrow(|c| c.iter().any(|e| e.message == id)) {
+            store(id, channel, pills);
+            invalidate(Some(id));
          }
-         let keys: Vec<String> = with_entry(id, Some(channel), |entry| {
-            reactions
-               .iter()
-               .filter_map(|r| {
-                  let (key, label) = emoji_of(&r.get("emoji")?);
-                  let count = r.get("count").and_then(|v| v.unsigned()).unwrap_or(0) as u32;
-                  let reaction = reaction_mut(entry, &key, &label);
-                  reaction.label = label;
-                  reaction.count = count;
-                  Some(key)
-               })
-               .collect::<Vec<_>>()
-         })
-         .unwrap_or_default();
-         let skip = CACHE.with_borrow(|c| c.iter().find(|e| e.message == id).is_some_and(hidden));
-         if !skip {
-            for key in keys {
-               enqueue(channel, id, key);
-            }
-         }
-         invalidate(Some(id));
       }
-      drain().await;
    }
 
    async fn gateway_event(tag: u32, payload: &Payload) {
+      if tag >= TAG_RELATIONSHIP {
+         load_blocked().await;
+         invalidate(None);
+         return;
+      }
       let json = payload.json();
-      let (Some(message), Some(user)) =
-         (json.get("message_id").and_then(|v| v.unsigned()), json.get("user_id").and_then(|v| v.unsigned()))
-      else {
+      let Some(message) = json.get("message_id").and_then(|v| v.unsigned()) else {
          return;
       };
-      let channel = json.get("channel_id").and_then(|v| v.unsigned());
-      let Some((key, label)) = json.get("emoji").map(|e| emoji_of(&e)) else {
-         return;
-      };
-      if tag == 1 {
-         with_entry(message, None, |entry| {
-            let reaction = reaction_mut(entry, &key, &label);
-            reaction.users.retain(|u| u.id != user);
-            reaction.count = reaction.count.saturating_sub(1);
-            entry.reactions.retain(|r| r.count > 0);
-         });
-         invalidate(Some(message));
-         return;
+      // A message not drawn yet is read whole when it is.
+      if tag == TAG_REMOVE_ALL {
+         update(message, |entry| entry.reactions.clear());
+      } else {
+         let Some(emoji) = json.get("emoji").map(|e| emoji_of(&e)) else {
+            return;
+         };
+         if tag == TAG_REMOVE_EMOJI {
+            update(message, |entry| entry.reactions.retain(|r| r.emoji.key != emoji.key));
+         } else {
+            let Some(user) = json.get("user_id").and_then(|v| v.unsigned()) else {
+               return;
+            };
+            let burst = json.get("type").and_then(|v| v.integer()) == Some(1)
+               || json.get("burst").and_then(|v| v.boolean()) == Some(true);
+            let same = |r: &Reaction| r.emoji.key == emoji.key && r.burst == burst;
+            if tag == TAG_REMOVE {
+               update(message, |entry| {
+                  if let Some(reaction) = entry.reactions.iter_mut().find(|r| same(r)) {
+                     reaction.users.retain(|u| u.id != user);
+                     reaction.count = reaction.count.saturating_sub(1);
+                  }
+                  entry.reactions.retain(|r| r.count > 0);
+               });
+            } else {
+               let reactor = json.get("member").and_then(|m| m.get("user")).and_then(|u| user_of(&u));
+               update(message, |entry| {
+                  let at = entry.reactions.iter().position(|r| same(r)).unwrap_or_else(|| {
+                     entry.reactions.push(Reaction { emoji: emoji.clone(), burst, count: 0, users: Vec::new() });
+                     entry.reactions.len() - 1
+                  });
+                  let reaction = &mut entry.reactions[at];
+                  if reaction.users.iter().any(|u| u.id == user) {
+                     return;
+                  }
+                  reaction.count += 1;
+                  match reactor {
+                     Some(reactor) => reaction.users.push(reactor),
+                     // A reaction in a DM carries no member, so the next draw loads who it was.
+                     None => forget(message, &emoji.key, burst),
+                  }
+               });
+            }
+         }
       }
-      let reactor = json.get("member").and_then(|m| m.get("user")).and_then(|u| user_of(&u));
-      let known = with_entry(message, channel, |entry| {
-         let reaction = reaction_mut(entry, &key, &label);
-         if reaction.users.iter().any(|u| u.id == user) {
-            return true;
-         }
-         reaction.count += 1;
-         match reactor {
-            Some(reactor) => {
-               reaction.users.push(reactor);
-               true
-            },
-            None => false,
-         }
-      });
       invalidate(Some(message));
-      // A reaction in a DM carries no member, so load who it was.
-      if known == Some(false)
-         && let Some(channel) = channel
-      {
-         FETCHED.with_borrow_mut(|done| done.retain(|(m, k)| !(*m == message && *k == key)));
-         enqueue(channel, message, key);
-         drain().await;
-      }
    }
 
    fn render(_tag: u32, id: u64) -> Option<Rendered> {
-      CACHE.with_borrow(|cache| cache.iter().find(|e| e.message == id).and_then(render_entry))
+      seed(id);
+      let pieces = CACHE.with_borrow(|cache| {
+         let entry = cache.iter().find(|e| e.message == id)?;
+         if hidden(entry) {
+            return None;
+         }
+         want(entry);
+         let max = setting_u32("max") as usize;
+         Some(
+            entry
+               .reactions
+               .iter()
+               .map(|r| {
+                  let names: Vec<&str> = visible(&r.users).iter().map(|u| u.name.as_str()).collect();
+                  let label =
+                     if r.burst { format!("✨{}", r.emoji.label) } else { r.emoji.label.clone() };
+                  Piece {
+                     text:  line(&label, &names, r.count, max),
+                     color: None,
+                     icons: Vec::new(),
+                  }
+               })
+               .collect::<Vec<_>>(),
+         )
+      })?;
+      if !BUSY.get() && !QUEUE.with_borrow(VecDeque::is_empty) {
+         defer(TAG_DRAIN, 0);
+      }
+      (!pieces.is_empty()).then_some(Rendered { pieces, tint: None })
+   }
+
+   /// A click on a line lists its people with their avatars.
+   fn message_clicked(_tag: u32, message: &Message) -> bool {
+      if !matches!(clicked_on(), ClickSpot::Decoration) {
+         return false;
+      }
+      let (Some(id), Some(clicked)) = (message.id(), clicked_decoration()) else {
+         return false;
+      };
+      show_reactors(id, clicked.piece as usize).unwrap_or_else(|err| {
+         write(Level::Warn, &format!("reactors list: {err:?}"));
+         false
+      })
    }
 }

@@ -7,7 +7,7 @@
 | `bgvideo` | A looping video or image behind Discord's window | macOS arm64 | [BgVideo](https://github.com/Fokiiiiiii/BgVideo) | MIT |
 | `translator` | Translates incoming and outgoing messages | all | [Translator](https://github.com/mwittrien/BetterDiscordAddons) by DevilBro | GPL-2.0 |
 | `image-utilities` | Copy, open and reverse search images, avatars, server icons and banners | all | [ImageUtilities](https://github.com/mwittrien/BetterDiscordAddons) by DevilBro | GPL-2.0 |
-| `whoreacted` | Names of the people who reacted, under each message | all | [WhoReacted](https://github.com/jaimeadf/BetterDiscordPlugins) by jaimeadf | MIT |
+| `whoreacted` | Who reacted, under each message; click a line for their avatars | all | [WhoReacted](https://github.com/jaimeadf/BetterDiscordPlugins) by jaimeadf | MIT |
 
 Each folder carries its own `LICENSE`. Where a port differs from the original, the top of its
 `src/lib.rs` says how.
